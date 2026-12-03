@@ -5,8 +5,108 @@ namespace VrcTranslator;
 
 public sealed record IncomingTranslation(string Text, long RecognizedAt, long ReadyAt);
 
+public sealed class IncomingPauseGate : IDisposable
+{
+    private readonly object guard = new();
+    private CancellationTokenSource? paused;
+    private TaskCompletionSource resumed = Completed();
+    private int depth;
+    private bool disposed;
+
+    public bool IsPaused
+    {
+        get { lock (guard) return depth > 0; }
+    }
+
+    public CancellationTokenSource CreateLinkedScope(CancellationToken cancellation)
+    {
+        lock (guard)
+        {
+            if (disposed) return CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            if (depth > 0)
+            {
+                var alreadyPaused = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+                alreadyPaused.Cancel();
+                return alreadyPaused;
+            }
+            paused ??= new CancellationTokenSource();
+            return CancellationTokenSource.CreateLinkedTokenSource(cancellation, paused.Token);
+        }
+    }
+
+    public void Pause()
+    {
+        CancellationTokenSource? toCancel = null;
+        lock (guard)
+        {
+            if (disposed) return;
+            if (++depth == 1)
+            {
+                if (resumed.Task.IsCompleted)
+                    resumed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                paused ??= new CancellationTokenSource();
+                toCancel = paused;
+            }
+        }
+        toCancel?.Cancel();
+    }
+
+    public void Resume()
+    {
+        TaskCompletionSource? toResume = null;
+        CancellationTokenSource? oldPause = null;
+        lock (guard)
+        {
+            if (disposed || depth == 0) return;
+            if (--depth == 0)
+            {
+                oldPause = paused;
+                paused = null;
+                toResume = resumed;
+            }
+        }
+        oldPause?.Dispose();
+        toResume?.TrySetResult();
+    }
+
+    public Task WaitUntilResumedAsync(CancellationToken cancellation)
+    {
+        Task wait;
+        lock (guard)
+        {
+            if (depth == 0 || disposed) return Task.CompletedTask;
+            wait = resumed.Task;
+        }
+        return wait.WaitAsync(cancellation);
+    }
+
+    public void Dispose()
+    {
+        CancellationTokenSource? oldPause;
+        TaskCompletionSource toResume;
+        lock (guard)
+        {
+            if (disposed) return;
+            disposed = true;
+            depth = 0;
+            oldPause = paused;
+            paused = null;
+            toResume = resumed;
+        }
+        oldPause?.Dispose();
+        toResume.TrySetResult();
+    }
+
+    private static TaskCompletionSource Completed()
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        tcs.SetResult();
+        return tcs;
+    }
+}
+
 public sealed class IncomingSpeech(Settings settings, BailianClient asr, TranslationClient translator, Action<string> log,
-    Func<Settings>? currentSettings = null)
+    Func<Settings>? currentSettings = null, IncomingPauseGate? pauseGate = null)
 {
     private static readonly TimeSpan TranslationDeadline = TimeSpan.FromSeconds(5);
     private static readonly string[] IncomingTarget = ["ZH-HANS"];
@@ -27,7 +127,8 @@ public sealed class IncomingSpeech(Settings settings, BailianClient asr, Transla
     private string? translationError;
     private string? outcome;
 
-    public string Status => Volatile.Read(ref reconnectReason) is { } reason ? $"正在重连 · {reason}" :
+    public string Status => pauseGate?.IsPaused == true ? "已暂停 · 优先处理本人发言" :
+        Volatile.Read(ref reconnectReason) is { } reason ? $"正在重连 · {reason}" :
         Volatile.Read(ref translationError) is { } error ? $"翻译错误 · {error}" :
         Volatile.Read(ref outcome) is { } note ? $"正在监听 · {note}" : "正在监听";
 
@@ -55,8 +156,19 @@ public sealed class IncomingSpeech(Settings settings, BailianClient asr, Transla
         int consecutiveFailures = 0;
         while (true)
         {
-            var utterance = await audio.WaitForSpeechAsync(capturedSince, cancellation).ConfigureAwait(false);
-            using var taskLifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            if (pauseGate is not null)
+                await pauseGate.WaitUntilResumedAsync(cancellation).ConfigureAwait(false);
+            using var pauseScope = pauseGate?.CreateLinkedScope(cancellation);
+            var activeToken = pauseScope?.Token ?? cancellation;
+            IncomingAudio.Utterance utterance;
+            try { utterance = await audio.WaitForSpeechAsync(capturedSince, activeToken).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (!cancellation.IsCancellationRequested && pauseScope?.IsCancellationRequested == true)
+            {
+                await pauseGate!.WaitUntilResumedAsync(cancellation).ConfigureAwait(false);
+                capturedSince = Stopwatch.GetTimestamp() - Stopwatch.Frequency * 300 / 1000;
+                continue;
+            }
+            using var taskLifetime = CancellationTokenSource.CreateLinkedTokenSource(activeToken);
             taskLifetime.CancelAfter(TimeSpan.FromSeconds(25));
             bool recognized = false;
             string failure;
@@ -66,7 +178,7 @@ public sealed class IncomingSpeech(Settings settings, BailianClient asr, Transla
                 var audioFrames = audio.ReadSpeechAsync(utterance, cloud.IncomingSentenceSilenceMs, taskLifetime.Token);
                 await asr.StreamSentencesAsync(cloud, audioFrames, sentence =>
                 {
-                    if (cancellation.IsCancellationRequested) return;
+                    if (activeToken.IsCancellationRequested) return;
                     recognized = true;
                     consecutiveFailures = 0;
                     long recognizedAt = Stopwatch.GetTimestamp();
@@ -81,6 +193,12 @@ public sealed class IncomingSpeech(Settings settings, BailianClient asr, Transla
                 }, taskLifetime.Token, () => Volatile.Write(ref reconnectReason, null)).ConfigureAwait(false);
                 consecutiveFailures = 0;
                 if (!recognized) Note("最近一段未识别到完整语句");
+                continue;
+            }
+            catch (OperationCanceledException) when (!cancellation.IsCancellationRequested && pauseScope?.IsCancellationRequested == true)
+            {
+                await pauseGate!.WaitUntilResumedAsync(cancellation).ConfigureAwait(false);
+                capturedSince = Stopwatch.GetTimestamp() - Stopwatch.Frequency * 300 / 1000;
                 continue;
             }
             catch (BailianConnectionException error) when (!error.CanRetry) { throw new ServiceException(error.Message); }
@@ -103,6 +221,8 @@ public sealed class IncomingSpeech(Settings settings, BailianClient asr, Transla
         await foreach (var sentence in pending.Reader.ReadAllAsync(cancellation).ConfigureAwait(false))
         {
             cancellation.ThrowIfCancellationRequested();
+            if (pauseGate is not null)
+                await pauseGate.WaitUntilResumedAsync(cancellation).ConfigureAwait(false);
             TimeSpan remaining = TranslationDeadline - Stopwatch.GetElapsedTime(sentence.RecognizedAt);
             if (remaining <= TimeSpan.Zero)
             {

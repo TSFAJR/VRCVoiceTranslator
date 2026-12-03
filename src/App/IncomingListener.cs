@@ -10,9 +10,9 @@ internal sealed class IncomingListener : IDisposable
     private int capturing;
 
     private IncomingListener(int processId, WaitHandle target, Settings settings, BailianClient asr, TranslationClient translator, Action<string> log,
-        Func<Settings> currentSettings)
+        Func<Settings> currentSettings, IncomingPauseGate? pauseGate)
     {
-        speech = new(settings, asr, translator, log, currentSettings);
+        speech = new(settings, asr, translator, log, currentSettings, pauseGate);
         Work = RunAsync(processId, target, settings);
     }
 
@@ -23,7 +23,7 @@ internal sealed class IncomingListener : IDisposable
     public void Dispose() => stop.Dispose();
 
     public static IncomingListener Start(Settings settings, BailianClient asr, TranslationClient translator, Action<string> log,
-        Func<Settings> currentSettings)
+        Func<Settings> currentSettings, IncomingPauseGate? pauseGate = null)
     {
         if (!settings.Subtitles.Enabled) throw new ServiceException("请先开启头显字幕并保存设置。");
         if ((BailianEndpoints.ConfigurationError(settings) ?? TranslationClient.ConfigurationError(settings)) is { } error)
@@ -50,7 +50,7 @@ internal sealed class IncomingListener : IDisposable
                 selectedId = process.Id;
             }
             if (selected is null) throw new ServiceException("请先启动 VRChat PC 版。");
-            var listener = new IncomingListener(selectedId, selected, settings, asr, translator, log, currentSettings);
+            var listener = new IncomingListener(selectedId, selected, settings, asr, translator, log, currentSettings, pauseGate);
             selected = null; // RunAsync owns the handle until capture has stopped.
             return listener;
         }

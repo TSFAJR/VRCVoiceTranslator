@@ -28,6 +28,7 @@ public sealed record Settings
     public int IncomingSentenceSilenceMs { get; init; } = 300;
     public int KeyboardVirtualKey { get; init; } = 0x77;
     public VrBindingMode VrBinding { get; init; } = VrBindingMode.Chord;
+    public bool LaunchWithSteamVr { get; init; }
     public bool ExperimentalVrInputOverride { get; init; }
     public int MaxRecordingSeconds { get; init; } = 12;
     public string BailianWorkspaceId { get; init; } = "";

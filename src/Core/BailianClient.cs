@@ -19,15 +19,17 @@ public sealed class BailianClient
     private readonly Func<Settings, CancellationToken, Task<WebSocket>> connect;
     private readonly TimeSpan startupTimeout;
     private readonly TimeSpan startupRetryAfter;
+    private readonly TimeSpan finalHedgeAfter;
     private readonly Action<string>? log;
 
     public BailianClient(Func<Settings, CancellationToken, Task<WebSocket>>? connect = null, TimeSpan? startupTimeout = null,
-        Action<string>? log = null, TimeSpan? startupRetryAfter = null)
+        Action<string>? log = null, TimeSpan? startupRetryAfter = null, TimeSpan? finalHedgeAfter = null)
     {
         this.connect = connect ?? ConnectAsync;
         this.startupTimeout = startupTimeout ?? TimeSpan.FromSeconds(8);
         this.startupRetryAfter = startupRetryAfter ??
-            (this.startupTimeout >= TimeSpan.FromSeconds(4) ? TimeSpan.FromSeconds(2) : Timeout.InfiniteTimeSpan);
+            (this.startupTimeout >= TimeSpan.FromSeconds(3) ? TimeSpan.FromMilliseconds(950) : Timeout.InfiniteTimeSpan);
+        this.finalHedgeAfter = finalHedgeAfter ?? TimeSpan.FromMilliseconds(1250);
         this.log = log;
     }
 
@@ -49,46 +51,19 @@ public sealed class BailianClient
     {
         if (BailianEndpoints.ConfigurationError(settings) is { } error) throw new ServiceException(error);
 
-        var finishing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         using var startup = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         startup.CancelAfter(startupTimeout);
-        WebSocket? socket = null;
-        Task<string>? receiver = null;
-        Task? sender = null;
         var hotwords = settings.RecognitionHotwordsEnabled ? settings.RecognitionHotwords : null;
         bool incoming = onSentence is not null;
         string source = incoming ? "来话" : "麦克风";
+        object payload = RunPayload(settings, incoming, hotwords);
+        bool canHedgeFinal = !incoming && finalHedgeAfter > TimeSpan.Zero && finalHedgeAfter != Timeout.InfiniteTimeSpan;
+        using var recordedPcm = canHedgeFinal ? new MemoryStream() : null;
+        AttemptSession? primary = null;
         try
         {
-            string id = "";
-            for (int attempt = 0; ; attempt++)
-            {
-                bool canRetry = attempt == 0 && startupRetryAfter > TimeSpan.Zero && startupRetryAfter < startupTimeout;
-                using var attemptLimit = canRetry ? CancellationTokenSource.CreateLinkedTokenSource(startup.Token) : null;
-                attemptLimit?.CancelAfter(startupRetryAfter);
-                var attemptToken = attemptLimit?.Token ?? startup.Token;
-                var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                id = Guid.NewGuid().ToString();
-                try
-                {
-                    socket = await connect(settings, attemptToken).ConfigureAwait(false);
-                    await SendJsonAsync(socket, "run-task", id, RunPayload(settings, incoming, hotwords), attemptToken).ConfigureAwait(false);
-                    receiver = ReceiveResultsAsync(socket, id, ready, finishing.Task, onSentence, lifetime.Token);
-                    var startedOrEnded = await Task.WhenAny(ready.Task, receiver).WaitAsync(attemptToken).ConfigureAwait(false);
-                    if (startedOrEnded == receiver) return await receiver.ConfigureAwait(false);
-                    break;
-                }
-                catch (OperationCanceledException) when (canRetry && !startup.IsCancellationRequested && attemptLimit!.IsCancellationRequested)
-                {
-                    log?.Invoke($"{source}识别启动较慢，正在重试连接。");
-                    socket?.Abort();
-                    await ObserveAsync(receiver).ConfigureAwait(false);
-                    socket?.Dispose();
-                    socket = null;
-                    receiver = null;
-                }
-            }
+            primary = await StartHedgingAttemptAsync(settings, payload, onSentence, source, lifetime.Token, startup.Token).ConfigureAwait(false);
             startup.CancelAfter(Timeout.InfiniteTimeSpan);
             if (log is not null)
             {
@@ -98,17 +73,20 @@ public sealed class BailianClient
             }
             onStarted?.Invoke();
 
-            sender = SendAudioAsync(socket, id, audio, finishing, lifetime.Token);
-            var first = await Task.WhenAny(sender, receiver).ConfigureAwait(false);
-            if (first == sender)
+            primary.Sender = SendAudioAsync(primary.Socket!, primary.Id, audio, primary.Finishing, recordedPcm, primary.Scope.Token);
+            var first = await Task.WhenAny(primary.Sender, primary.Receiver!).ConfigureAwait(false);
+            if (first == primary.Sender)
             {
-                await sender.ConfigureAwait(false);
-                return onSentence is not null
-                    ? await receiver.WaitAsync(TimeSpan.FromSeconds(5), lifetime.Token).ConfigureAwait(false)
-                    : await receiver.ConfigureAwait(false);
+                await primary.Sender.ConfigureAwait(false);
+                if (incoming)
+                    return await primary.Receiver!.WaitAsync(TimeSpan.FromSeconds(5), lifetime.Token).ConfigureAwait(false);
+                if (!canHedgeFinal)
+                    return await primary.Receiver!.ConfigureAwait(false);
+                return await AwaitFinalWithHedgeAsync(primary, payload, settings,
+                    recordedPcm!.GetBuffer().AsMemory(0, (int)recordedPcm.Length), lifetime.Token).ConfigureAwait(false);
             }
-            string result = await receiver.ConfigureAwait(false);
-            await sender.ConfigureAwait(false);
+            string result = await primary.Receiver!.ConfigureAwait(false);
+            await primary.Sender.ConfigureAwait(false);
             return result;
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested && startup.IsCancellationRequested)
@@ -127,10 +105,165 @@ public sealed class BailianClient
         finally
         {
             lifetime.Cancel();
-            socket?.Abort();
-            await ObserveAsync(sender).ConfigureAwait(false);
-            await ObserveAsync(receiver).ConfigureAwait(false);
-            socket?.Dispose();
+            if (primary is not null) await primary.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async Task<AttemptSession> StartHedgingAttemptAsync(Settings settings, object payload,
+        Action<RecognizedSentence>? onSentence, string source, CancellationToken lifetimeToken, CancellationToken startupToken)
+    {
+        var first = new AttemptSession(lifetimeToken);
+        AttemptSession? second = null;
+        AttemptSession? chosen = null;
+        int winnerSlot = 0;
+        bool Claim(AttemptSession attempt, int slot)
+        {
+            if (Interlocked.CompareExchange(ref winnerSlot, slot, 0) != 0) return false;
+            Volatile.Write(ref attempt.Selected, 1);
+            return true;
+        }
+        try
+        {
+            var firstTask = OpenAttemptAsync(first, payload, settings, onSentence, () => Claim(first, 1), startupToken);
+            bool canHedge = startupRetryAfter > TimeSpan.Zero && startupRetryAfter < startupTimeout;
+            if (!canHedge)
+            {
+                await firstTask.ConfigureAwait(false);
+                return chosen = first;
+            }
+
+            using (var hedgeTimer = CancellationTokenSource.CreateLinkedTokenSource(startupToken))
+            {
+                var initial = await Task.WhenAny(firstTask, Task.Delay(startupRetryAfter, hedgeTimer.Token)).ConfigureAwait(false);
+                hedgeTimer.Cancel();
+                if (initial == firstTask)
+                {
+                    if (firstTask.IsCompletedSuccessfully) return chosen = first;
+                    if (!CanRetryStartupFailure(firstTask.Exception?.InnerException, startupToken))
+                        await firstTask.ConfigureAwait(false);
+                }
+            }
+
+            log?.Invoke($"{source}识别启动较慢，正在重试连接。");
+            second = new AttemptSession(lifetimeToken);
+            var secondTask = OpenAttemptAsync(second, payload, settings, onSentence, () => Claim(second, 2), startupToken);
+            if (firstTask.IsCompleted)
+            {
+                await secondTask.ConfigureAwait(false);
+                return chosen = second;
+            }
+
+            var finished = await Task.WhenAny(firstTask, secondTask).WaitAsync(startupToken).ConfigureAwait(false);
+            if (finished.IsCompletedSuccessfully)
+            {
+                chosen = finished == firstTask ? first : second;
+                return chosen;
+            }
+            if (!CanRetryStartupFailure(finished.Exception?.InnerException, startupToken))
+                await finished.ConfigureAwait(false);
+
+            var remainingTask = finished == firstTask ? secondTask : firstTask;
+            await remainingTask.WaitAsync(startupToken).ConfigureAwait(false);
+            chosen = finished == firstTask ? second : first;
+            return chosen;
+        }
+        finally
+        {
+            if (first != chosen) await first.DisposeAsync().ConfigureAwait(false);
+            if (second is not null && second != chosen) await second.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private static bool CanRetryStartupFailure(Exception? error, CancellationToken startupToken) =>
+        !startupToken.IsCancellationRequested && error is WebSocketException or BailianConnectionException { CanRetry: true };
+
+    private async Task OpenAttemptAsync(AttemptSession attempt, object payload, Settings settings,
+        Action<RecognizedSentence>? onSentence, Func<bool> claimWinner, CancellationToken startupToken)
+    {
+        using var connectScope = CancellationTokenSource.CreateLinkedTokenSource(startupToken, attempt.Scope.Token);
+        attempt.Socket = await connect(settings, connectScope.Token).ConfigureAwait(false);
+        await SendJsonAsync(attempt.Socket, "run-task", attempt.Id, payload, connectScope.Token).ConfigureAwait(false);
+        Action<RecognizedSentence>? gated = onSentence is null ? null : sentence =>
+        {
+            if (Volatile.Read(ref attempt.Selected) != 0) onSentence(sentence);
+        };
+        attempt.Receiver = ReceiveResultsAsync(attempt.Socket, attempt.Id, attempt.Ready, attempt.Finishing.Task, gated, claimWinner, attempt.Scope.Token);
+        var startedOrEnded = await Task.WhenAny(attempt.Ready.Task, attempt.Receiver).WaitAsync(connectScope.Token).ConfigureAwait(false);
+        if (startedOrEnded == attempt.Receiver) _ = await attempt.Receiver.ConfigureAwait(false);
+    }
+
+    private async Task<string> AwaitFinalWithHedgeAsync(AttemptSession primary, object payload, Settings settings,
+        ReadOnlyMemory<byte> pcm, CancellationToken lifetimeToken)
+    {
+        using (var hedgeTimer = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken))
+        {
+            var settled = await Task.WhenAny(primary.Receiver!, Task.Delay(finalHedgeAfter, hedgeTimer.Token)).ConfigureAwait(false);
+            hedgeTimer.Cancel();
+            if (settled == primary.Receiver)
+            {
+                if (primary.Receiver!.IsCompletedSuccessfully || lifetimeToken.IsCancellationRequested ||
+                    primary.Receiver.Exception?.InnerException is not WebSocketException)
+                {
+                    return await primary.Receiver.ConfigureAwait(false);
+                }
+            }
+        }
+
+        log?.Invoke("麦克风识别等待结果较慢，已并发发起备用识别。");
+        await using var backup = new AttemptSession(lifetimeToken);
+        var backupTask = RunReplayAttemptAsync(backup, payload, settings, pcm, lifetimeToken);
+        if (primary.Receiver!.IsCompleted)
+            return await backupTask.ConfigureAwait(false);
+
+        var firstDone = await Task.WhenAny(primary.Receiver, backupTask).ConfigureAwait(false);
+        if (firstDone.IsCompletedSuccessfully)
+        {
+            if (firstDone == backupTask) log?.Invoke("备用识别已率先返回结果。");
+            return await firstDone.ConfigureAwait(false);
+        }
+        var other = firstDone == primary.Receiver ? backupTask : primary.Receiver;
+        if (firstDone == backupTask && other == primary.Receiver) return await primary.Receiver.ConfigureAwait(false);
+        string fallback = await backupTask.ConfigureAwait(false);
+        log?.Invoke("备用识别已率先返回结果。");
+        return fallback;
+    }
+
+    private async Task<string> RunReplayAttemptAsync(AttemptSession backup, object payload, Settings settings,
+        ReadOnlyMemory<byte> pcm, CancellationToken lifetimeToken)
+    {
+        using var replayStartup = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken, backup.Scope.Token);
+        replayStartup.CancelAfter(startupTimeout);
+        await OpenAttemptAsync(backup, payload, settings, onSentence: null, static () => true, replayStartup.Token).ConfigureAwait(false);
+        replayStartup.CancelAfter(Timeout.InfiniteTimeSpan);
+        for (int offset = 0; offset < pcm.Length; offset += FrameBytes)
+        {
+            int size = Math.Min(FrameBytes, pcm.Length - offset);
+            await backup.Socket!.SendAsync(pcm.Slice(offset, size), WebSocketMessageType.Binary, true, backup.Scope.Token).ConfigureAwait(false);
+        }
+        backup.Finishing.TrySetResult();
+        await SendJsonAsync(backup.Socket!, "finish-task", backup.Id, new { input = new { } }, backup.Scope.Token).ConfigureAwait(false);
+        return await backup.Receiver!.ConfigureAwait(false);
+    }
+
+    private sealed class AttemptSession(CancellationToken parent) : IAsyncDisposable
+    {
+        public readonly CancellationTokenSource Scope = CancellationTokenSource.CreateLinkedTokenSource(parent);
+        public readonly TaskCompletionSource Ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Finishing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly string Id = Guid.NewGuid().ToString();
+        public WebSocket? Socket;
+        public Task<string>? Receiver;
+        public Task? Sender;
+        public int Selected;
+
+        public async ValueTask DisposeAsync()
+        {
+            Scope.Cancel();
+            Socket?.Abort();
+            await ObserveAsync(Sender).ConfigureAwait(false);
+            await ObserveAsync(Receiver).ConfigureAwait(false);
+            Socket?.Dispose();
+            Scope.Dispose();
         }
     }
 
@@ -193,13 +326,14 @@ public sealed class BailianClient
     }
 
     private static async Task SendAudioAsync(WebSocket socket, string id, IAsyncEnumerable<byte[]> audio,
-        TaskCompletionSource finishing, CancellationToken cancellation)
+        TaskCompletionSource finishing, MemoryStream? recordedPcm, CancellationToken cancellation)
     {
         var frame = new byte[FrameBytes];
         int used = 0;
         await foreach (byte[] chunk in audio.WithCancellation(cancellation).ConfigureAwait(false))
         {
             cancellation.ThrowIfCancellationRequested();
+            recordedPcm?.Write(chunk, 0, chunk.Length);
             int offset = 0;
             while (offset < chunk.Length)
             {
@@ -219,7 +353,7 @@ public sealed class BailianClient
     }
 
     private static async Task<string> ReceiveResultsAsync(WebSocket socket, string id, TaskCompletionSource ready,
-        Task finishing, Action<RecognizedSentence>? onSentence, CancellationToken cancellation)
+        Task finishing, Action<RecognizedSentence>? onSentence, Func<bool> claimWinner, CancellationToken cancellation)
     {
         var sentences = onSentence is null ? new SortedDictionary<int, string>() : null;
         int lastReported = 0;
@@ -240,7 +374,9 @@ public sealed class BailianClient
                 !Text(header, "task_id", out var taskId) || taskId != id || !Text(header, "event", out var type)) continue;
             switch (type)
             {
-                case "task-started": ready.TrySetResult(); break;
+                case "task-started":
+                    if (claimWinner()) ready.TrySetResult();
+                    break;
                 case "task-failed":
                     Text(header, "error_code", out var code);
                     throw new ServiceException($"百炼识别失败（{SafeCode(code)}）。");

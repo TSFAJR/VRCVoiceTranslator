@@ -5,6 +5,7 @@ namespace VrcTranslator.Desktop;
 internal sealed class RecognitionVocabularyDialog : Form
 {
     private readonly SettingsSwitch enabled = new("使用识别热词");
+    private readonly SettingsSwitch builtinCorrections = new("启用内置 VRChat 纠错词库");
     private readonly TextBox entries = Editor("识别热词");
     private readonly TextBox context = Editor("识别上下文", wrap: true);
     private readonly TextBox corrections = Editor("识别纠错");
@@ -21,11 +22,12 @@ internal sealed class RecognitionVocabularyDialog : Form
         ShowInTaskbar = false;
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(588, 455);
-        MinimumSize = new Size(530, 410);
+        ClientSize = new Size(588, 488);
+        MinimumSize = new Size(530, 440);
         Padding = new Padding(16, 10, 16, 12);
         DoubleBuffered = true;
         enabled.Checked = useHotwords;
+        builtinCorrections.Checked = terminology.UseBuiltinCorrections;
         Vocabulary = vocabulary;
         Terminology = terminology;
         entries.Lines = vocabulary.Select(pair => pair.Value == RecognitionVocabulary.DefaultWeight
@@ -33,7 +35,7 @@ internal sealed class RecognitionVocabularyDialog : Form
             : FormattableString.Invariant($"{pair.Key}\t{pair.Value}")).ToArray();
         context.Text = terminology.Context.ReplaceLineEndings(Environment.NewLine);
         context.PlaceholderText = "在 VRChat 里，全追是全身追踪的简称。";
-        corrections.Lines = terminology.Corrections.Select(rule => $"{rule.From}\t{rule.To}").ToArray();
+        corrections.Lines = TerminologySettings.FormatCorrectionLines(terminology.Corrections);
         terms.Lines = terminology.Terms.Select(term => $"{term.Source}\t{term.TargetLanguage}\t{term.Target}").ToArray();
 
         bool singapore = region == BailianRegion.Singapore;
@@ -46,14 +48,20 @@ internal sealed class RecognitionVocabularyDialog : Form
         if (singapore)
             heading.Place(Label("新加坡子业务空间不支持即时热词，请关闭上方开关。", LabelTone.Muted), 0, 88, 556, 22);
 
-        var recognition = new SettingsPage(556) { Dock = DockStyle.Top, Height = 154 };
+        var previewBuiltin = new SettingsButton("查看内置词库", SettingsButtonStyle.Outline);
+        previewBuiltin.Click += (_, _) => ShowBuiltinCorrections();
+
+        var recognition = new SettingsPage(556) { Dock = DockStyle.Top, Height = 196 };
         recognition.Place(Label("识别上下文（可选，最多 200 字）"), 0, 0, 416, 22);
         recognition.Place(CopyButton("在 VRChat 里，全追是全身追踪的简称。", "复制语料示例"), 440, 0, 116, 22);
         recognition.Place(new TextFrame(context), 0, 23, 556, 63);
         recognition.Place(Label("仅将这里填写的语料随百炼识别请求发送。", LabelTone.Muted), 0, 88, 556, 20);
-        recognition.Place(Label("识别纠错"), 0, 110, 350, 25);
-        recognition.Place(CopyButton("什么全锥 → 什么全追\r\nKeepful → Kipfel"), 440, 110, 116, 25);
-        recognition.Place(Label("每行一条。按「误识别 → 正确写法」填写，两栏也可用 Tab 分隔。", LabelTone.Muted), 0, 135, 556, 19);
+        recognition.Place(Label($"启用内置 VRChat 纠错词库（{BuiltinCorrectionDictionary.RuleCount} 条）"), 0, 112, 270, 28);
+        recognition.Place(builtinCorrections, 274, 112, 52, 28);
+        recognition.Place(previewBuiltin, 440, 113, 116, 25);
+        recognition.Place(Label("自定义识别纠错（优先于内置词库）"), 0, 146, 350, 25);
+        recognition.Place(CopyButton("什么全锥、全锥 → 全追\r\nKeepful、Kipful → Kipfel"), 440, 146, 116, 25);
+        recognition.Place(Label("每行一条，支持「误识别1、误识别2 → 正确写法」（也可用逗号或 Tab 分隔）。", LabelTone.Muted), 0, 172, 556, 19);
 
         var translation = new SettingsPage(556) { Dock = DockStyle.Top, Height = 70 };
         translation.Place(Label("只随 Qwen-MT Flash 或 Lite 请求发送本句命中的术语。", LabelTone.Muted), 0, 0, 556, 23);
@@ -82,13 +90,12 @@ internal sealed class RecognitionVocabularyDialog : Form
             {
                 var updated = RecognitionVocabulary.ParseLines(entries.Lines);
                 page = 1;
-                var rules = ParseRows(corrections.Lines, 2, "识别纠错", allowArrow: true)
-                    .Select(row => new RecognitionCorrection(row[0], row[1])).ToArray();
-                var recognitionOptions = new TerminologySettings(context.Text, rules);
+                var rules = TerminologySettings.ParseCorrectionLines(corrections.Lines);
+                var recognitionOptions = new TerminologySettings(context.Text, rules, useBuiltinCorrections: builtinCorrections.Checked);
                 page = 2;
                 var translations = ParseRows(terms.Lines, 3, "译文术语")
                     .Select(row => new TranslationTerm(row[0], row[1], row[2])).ToArray();
-                Terminology = new(recognitionOptions.Context, recognitionOptions.Corrections, translations);
+                Terminology = new(recognitionOptions.Context, recognitionOptions.Corrections, translations, builtinCorrections.Checked);
                 Vocabulary = updated;
                 DialogResult = DialogResult.OK;
             }
@@ -152,6 +159,47 @@ internal sealed class RecognitionVocabularyDialog : Form
             { MessageBox.Show(this, "剪贴板暂时不可用。", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         };
         return button;
+    }
+
+    private void ShowBuiltinCorrections()
+    {
+        using var dialog = new Form
+        {
+            Font = Font,
+            Text = $"内置 VRChat 纠错词库（{BuiltinCorrectionDictionary.RuleCount} 条）",
+            StartPosition = FormStartPosition.CenterParent,
+            ShowInTaskbar = false,
+            AutoScaleDimensions = new SizeF(96, 96),
+            AutoScaleMode = AutoScaleMode.Dpi,
+            ClientSize = new Size(520, 420),
+            MinimumSize = new Size(440, 340),
+            Padding = new Padding(16, 12, 16, 12),
+            BackColor = UiTheme.Canvas,
+            ForeColor = UiTheme.Ink
+        };
+        var hint = Label("自定义规则与内置词条相同时优先使用自定义规则；写「原词 → 原词」可单独屏蔽某条内置规则。", LabelTone.Muted);
+        hint.Dock = DockStyle.Top;
+        hint.Height = 36;
+
+        var list = Editor("内置 VRChat 纠错词库", wrap: true);
+        list.ReadOnly = true;
+        list.Text = BuiltinCorrectionDictionary.FormatPreview();
+        list.SelectionStart = 0;
+        list.SelectionLength = 0;
+
+        var frame = new TextFrame(list) { Dock = DockStyle.Fill };
+        var footer = new SettingsPage(488) { Dock = DockStyle.Bottom, Height = 44 };
+        var close = new SettingsButton("关闭", SettingsButtonStyle.Primary) { DialogResult = DialogResult.OK };
+        footer.Place(close, 398, 10, 90, 32);
+
+        dialog.Controls.Add(frame);
+        dialog.Controls.Add(hint);
+        dialog.Controls.Add(footer);
+        dialog.AcceptButton = close;
+        dialog.CancelButton = close;
+        dialog.HandleCreated += (_, _) => UiTheme.ApplyCaption(dialog.Handle);
+        UiTheme.ApplyToChildren(dialog);
+        dialog.ShowDialog(this);
     }
 
     private static IEnumerable<string[]> ParseRows(string[] lines, int fields, string label, bool allowArrow = false)

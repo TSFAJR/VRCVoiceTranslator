@@ -1,5 +1,8 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Win32;
 using Valve.VR;
 using VrcTranslator;
 
@@ -7,7 +10,7 @@ namespace VrcTranslator.Desktop;
 
 internal readonly record struct VrStatus(bool Connected, bool Bound, TriggerState Trigger, string Text);
 
-internal sealed class SteamVr(Action<string> log) : IDisposable
+internal sealed class SteamVr(Action<string> log, Action<string>? reportError = null) : IDisposable
 {
     private const string AppKey = "com.vrcvoicetranslator.overlay";
     private const string ActionSet = "/actions/translator";
@@ -34,6 +37,7 @@ internal sealed class SteamVr(Action<string> log) : IDisposable
     private bool leftConnected;
     private bool rightConnected;
     private bool usingFallback;
+    private bool? appliedAutoLaunch;
     private string? lastConnectError;
     private string? inputError;
 
@@ -81,6 +85,7 @@ internal sealed class SteamVr(Action<string> log) : IDisposable
         }
 
         if (input is null) return new(true, false, default, inputError ?? "等待注册动作清单");
+        if (appliedAutoLaunch != settings.LaunchWithSteamVr) SyncAutoLaunch(settings.LaunchWithSteamVr);
 
         bool left = HandConnected(ETrackedControllerRole.LeftHand);
         bool right = HandConnected(ETrackedControllerRole.RightHand);
@@ -212,7 +217,9 @@ internal sealed class SteamVr(Action<string> log) : IDisposable
             return;
         }
         string folder = AppContext.BaseDirectory;
-        var registered = applications.AddApplicationManifest(Path.Combine(folder, "VRCVoiceTranslator.vrmanifest"), false);
+        string manifestPath = Path.GetFullPath(Path.Combine(folder, "VRCVoiceTranslator.vrmanifest"));
+        RemoveStaleManifests(applications, manifestPath);
+        var registered = applications.AddApplicationManifest(manifestPath, false);
         if (registered != EVRApplicationError.None)
         {
             SetInputError($"SteamVR 应用清单注册失败（{registered}）");
@@ -245,6 +252,53 @@ internal sealed class SteamVr(Action<string> log) : IDisposable
         log("SteamVR 动作清单已加载。");
     }
 
+    private void RemoveStaleManifests(CVRApplications applications, string currentManifest)
+    {
+        var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (applications.IsApplicationInstalled(AppKey))
+        {
+            var propertyError = EVRApplicationError.None;
+            var buffer = new StringBuilder(1024);
+            if (applications.GetApplicationPropertyString(AppKey, EVRApplicationProperty.WorkingDirectory_String, buffer, (uint)buffer.Capacity, ref propertyError) > 1 &&
+                propertyError == EVRApplicationError.None)
+            {
+                string registered = Path.GetFullPath(Path.Combine(buffer.ToString(), "VRCVoiceTranslator.vrmanifest"));
+                if (!registered.Equals(currentManifest, StringComparison.OrdinalIgnoreCase)) candidates.Add(registered);
+            }
+        }
+        try
+        {
+            if (Registry.GetValue(@"HKEY_CURRENT_USER\Software\Valve\Steam", "SteamPath", null) is string steamPath &&
+                steamPath.Length > 0)
+            {
+                string appConfig = Path.Combine(steamPath, "config", "appconfig.json");
+                if (File.Exists(appConfig))
+                {
+                    using var stream = File.OpenRead(appConfig);
+                    using var json = JsonDocument.Parse(stream);
+                    if (json.RootElement.TryGetProperty("manifest_paths", out var paths) && paths.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var entry in paths.EnumerateArray())
+                        {
+                            if (entry.ValueKind != JsonValueKind.String || entry.GetString() is not { Length: > 0 } raw) continue;
+                            if (!Path.GetFileName(raw).Equals("VRCVoiceTranslator.vrmanifest", StringComparison.OrdinalIgnoreCase)) continue;
+                            string full = Path.GetFullPath(raw);
+                            if (!full.Equals(currentManifest, StringComparison.OrdinalIgnoreCase)) candidates.Add(raw);
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or ArgumentException or System.Security.SecurityException) { }
+
+        int removed = 0;
+        foreach (string stale in candidates)
+        {
+            if (applications.RemoveApplicationManifest(stale) == EVRApplicationError.None) removed++;
+        }
+        if (removed > 0) log($"已清理 {removed} 条旧的 SteamVR 应用清单路径。");
+    }
+
     private void SetInputError(string message)
     {
         if (inputError != message) log(message);
@@ -274,6 +328,26 @@ internal sealed class SteamVr(Action<string> log) : IDisposable
         current?.Destroy(disconnecting: false);
     }
 
+    private void SyncAutoLaunch(bool enabled)
+    {
+        var applications = OpenVR.Applications;
+        if (applications is null) return;
+        if (applications.GetApplicationAutoLaunch(AppKey) != enabled)
+        {
+            var error = applications.SetApplicationAutoLaunch(AppKey, enabled);
+            if (error != EVRApplicationError.None)
+            {
+                appliedAutoLaunch = enabled;
+                string message = $"设置跟随 SteamVR 启动失败（{error}）。";
+                if (reportError is not null) reportError(message);
+                else log(message);
+                return;
+            }
+            log(enabled ? "已开启跟随 SteamVR 启动。" : "已关闭跟随 SteamVR 启动。");
+        }
+        appliedAutoLaunch = enabled;
+    }
+
     private void Disconnect(TimeSpan now)
     {
         bool wasConnected = system is not null;
@@ -283,6 +357,7 @@ internal sealed class SteamVr(Action<string> log) : IDisposable
         system = null;
         leftConnected = rightConnected = false;
         usingFallback = false;
+        appliedAutoLaunch = null;
         if (wasConnected)
         {
             OpenVR.Shutdown();

@@ -31,6 +31,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Incoming translation uses the task snapshot and suppresses repeats", IncomingQwenTranslation),
     ("Translation terms are bounded, matched per target, and omitted for DeepL", TranslationTerminology),
     ("Literal corrections match whole English words and never cascade", TerminologyMatching),
+    ("Built-in VRChat correction dictionary layers, overrides, and parses many-to-one lines", BuiltinCorrectionDictionaryTests),
     ("Voice library restores old IDs and filters system voices", SpeechVoiceLibrary),
     ("Speech keyword priority, boundaries, fixed tags and plain mode", SpeechKeywordMatching),
     ("Speech tags stay out of translations, chatbox and subtitles", SpeechTagIsolation),
@@ -50,7 +51,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Bailian Workspace ID endpoints and legacy migration", WorkspaceMigration),
     ("Invalid API key characters and unvalidated expression fallback fail cleanly", InvalidCredentialsAndFallback),
     ("TTS pre-connect reuses open socket, falls back on stale close, and cleans up unused", TtsPreconnect),
-    ("ASR startup retry preserves audio and translation retries transient transport drops", StartupAndTransportRetries)
+    ("ASR startup retry preserves audio and translation retries transient transport drops", StartupAndTransportRetries),
+    ("Incoming speech yields immediately to outgoing priority and resumes without backoff", IncomingYieldsToOutgoingPriority),
+    ("ASR concurrent startup and post-release final hedging beat stalled nodes", AsrConcurrentAndFinalHedging)
 };
 int failures = 0;
 foreach (var test in tests)
@@ -854,6 +857,53 @@ static Task TerminologyMatching()
     return Task.CompletedTask;
 }
 
+static Task BuiltinCorrectionDictionaryTests()
+{
+    True(BuiltinCorrectionDictionary.RuleCount > 100);
+    True(BuiltinCorrectionDictionary.FormatPreview().Contains("VRChat"));
+
+    // Default enables built-in dictionary with zero user rules
+    var builtinOnly = TerminologySettings.Empty;
+    True(builtinOnly.UseBuiltinCorrections);
+    Equal("我在 VRChat 里用全追和 PhysBones。",
+        builtinOnly.Correct("我在 VR恰特 里用全锥和 fiz bones。", out int builtinHits));
+    Equal(3, builtinHits);
+
+    // Already-correct text returns exact same string with 0 hits
+    string alreadyCorrect = "我在 VRChat 里玩 VRC。";
+    string unchanged = builtinOnly.Correct(alreadyCorrect, out int noopHits);
+    True(ReferenceEquals(alreadyCorrect, unchanged));
+    Equal(0, noopHits);
+
+    // Disabling built-in dictionary skips built-in rules
+    var disabled = new TerminologySettings(useBuiltinCorrections: false);
+    Equal("我在 VR恰特 里用全锥。", disabled.Correct("我在 VR恰特 里用全锥。", out int disabledHits));
+    Equal(0, disabledHits);
+
+    // User rules override built-in rules; identity rule (From == To) suppresses built-in rule with 0 hits
+    var overridden = new TerminologySettings(corrections: [new("VR恰特", "自定义VRC"), new("全锥", "全锥")]);
+    Equal("我在 自定义VRC 里用全锥。", overridden.Correct("我在 VR恰特 里用全锥。", out int overrideHits));
+    Equal(1, overrideHits);
+
+    // Many-to-one parsing and grouped formatting
+    var parsed = TerminologySettings.ParseCorrectionLines([
+        "",
+        "VR chat、Vrchat, VR恰特 → VRChat",
+        "Keepful；Kipful\tKipfel"
+    ]);
+    Equal(5, parsed.Count);
+    Equal("VRChat", parsed[0].To);
+    Equal("VR恰特", parsed[2].From);
+    Equal("Kipfel", parsed[4].To);
+    var formatted = TerminologySettings.FormatCorrectionLines(parsed);
+    Equal(2, formatted.Length);
+    Equal("VR chat、Vrchat、VR恰特 → VRChat", formatted[0]);
+    Equal("Keepful、Kipful → Kipfel", formatted[1]);
+    _ = Throws<FormatException>(() => TerminologySettings.ParseCorrectionLines(["全锥、全锥 → 全追"]));
+    _ = Throws<FormatException>(() => TerminologySettings.ParseCorrectionLines(["缺少分隔符"]));
+    return Task.CompletedTask;
+}
+
 static Task SpeechVoiceLibrary()
 {
     var speech = new SpeechSettings
@@ -1339,6 +1389,7 @@ static Task ConfigRoundTrip()
         Equal<string?>(null, settings.Speech.MonitorDeviceId);
         Equal<string?>(null, settings.IncomingPlaybackDeviceId);
         True(!settings.IncomingStrongerNoiseFilter);
+        True(!settings.LaunchWithSteamVr);
         Equal(0x77, settings.KeyboardVirtualKey);
         Equal("EN-US,JA", string.Join(',', settings.TargetLanguages));
         File.WriteAllText(store.Path, """{"oscPort":9010,"subtitles":{"distanceMeters":2.0}}""");
@@ -1355,13 +1406,14 @@ static Task ConfigRoundTrip()
     Equal("", settings.Terminology.Context);
     Equal(0, settings.Terminology.Corrections.Count);
     Equal(0, settings.Terminology.Terms.Count);
+    True(settings.Terminology.UseBuiltinCorrections);
         Equal(300, settings.IncomingSentenceSilenceMs);
         _ = Throws<FormatException>(() => (settings with { IncomingSentenceSilenceMs = 199 }).Validate());
         _ = Throws<FormatException>(() => (settings with { IncomingSentenceSilenceMs = 6001 }).Validate());
-        store.Save(settings with { Appearance = AppearanceMode.Dark, BailianApiKey = "one", DeepLApiKey = "two:fx", TargetLanguages = ["ja", "en-us"],
+        store.Save(settings with { Appearance = AppearanceMode.Dark, LaunchWithSteamVr = true, BailianApiKey = "one", DeepLApiKey = "two:fx", TargetLanguages = ["ja", "en-us"],
             IncomingPlaybackDeviceId = "example-render-endpoint", IncomingStrongerNoiseFilter = true, IncomingSentenceSilenceMs = 225,
             RecognitionHotwordsEnabled = false, RecognitionHotwords = RecognitionVocabulary.ParseLines(["模型\t5", "Kipfel\t50"]),
-            Terminology = new("VRChat 术语", [new("全锥", "全追")], [new("全追", "en-us", "full-body tracking")]),
+            Terminology = new("VRChat 术语", [new("全锥", "全追")], [new("全追", "en-us", "full-body tracking")], useBuiltinCorrections: false),
             Speech = new() { Enabled = true, Mode = SpeechMode.JapaneseTranslation, VolumePercent = 35,
                 Expression = "whispers", Keywords = [], Rate = 1.25m,
                 ChineseVoice = "  zh-voice  ", EnglishVoice = "en-voice", JapaneseVoice = "ja-voice", OutputDeviceId = "tts-output",
@@ -1370,6 +1422,8 @@ static Task ConfigRoundTrip()
         string raw = File.ReadAllText(store.Path);
         True(raw.Contains("\"one\"") && raw.Contains("\"two:fx\""));
         True(raw.Contains("\"appearance\": \"dark\""));
+        True(raw.Contains("\"launchWithSteamVr\": true"));
+        True(store.Load().LaunchWithSteamVr);
         Equal(AppearanceMode.Dark, store.Load().Appearance);
         File.WriteAllText(store.Path, raw.Replace("\"appearance\": \"dark\"", "\"appearance\": \"light\""));
         Equal(AppearanceMode.Light, store.Load().Appearance);
@@ -1380,6 +1434,7 @@ static Task ConfigRoundTrip()
         Equal(50, store.Load().RecognitionHotwords["Kipfel"]);
         var terminology = store.Load().Terminology;
         Equal("VRChat 术语", terminology.Context);
+        True(!terminology.UseBuiltinCorrections);
         Equal("你用的是什么全追？", terminology.Correct("你用的是什么全锥？", out int corrections));
         Equal(1, corrections);
         Equal("full-body tracking", terminology.MatchTerms("全追", "EN-US").Single().Target);
@@ -1628,6 +1683,142 @@ static async Task StartupAndTransportRetries()
             CancellationToken.None);
         Equal(1, statusAttempts);
         True(batch.Errors.Single().Contains("429"));
+    }
+}
+
+static async Task IncomingYieldsToOutgoingPriority()
+{
+    using var first = new FakeSocket();
+    using var second = new FakeSocket();
+    using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    using var pause = new IncomingPauseGate();
+    using var http = FakeHttp((_, _) => Task.FromResult(TranslationResponse("EN", "恢复成功")));
+    int connections = 0;
+    var logs = new List<string>();
+    var asr = new BailianClient((_, _) => Task.FromResult<WebSocket>(Interlocked.Increment(ref connections) == 1 ? first : second));
+    var speech = new IncomingSpeech(CloudSettings(), asr, new TranslationClient(http), logs.Add, pauseGate: pause);
+    var feed = new IncomingAudio();
+    var work = speech.RunAsync(feed, stop.Token);
+
+    PushIncomingFrames(feed, PcmFrame(2400), 3);
+    string firstId = await first.TaskId();
+    first.Event("task-started", firstId);
+
+    // Outgoing starts (even nested with manual send): incoming ASR aborts immediately without reconnect error or backoff.
+    pause.Pause();
+    pause.Pause();
+    for (int i = 0; i < 50 && first.State != WebSocketState.Aborted; i++) await Task.Delay(10);
+    Equal(WebSocketState.Aborted, first.State);
+    True(speech.Status.Contains("优先处理本人发言"));
+
+    // Audio arriving while paused does not open a new ASR connection, even after a single Resume while nested.
+    pause.Resume();
+    PushIncomingFrames(feed, PcmFrame(2400), 5);
+    await Task.Delay(40);
+    Equal(1, Volatile.Read(ref connections));
+    True(pause.IsPaused);
+
+    // Final Resume immediately re-enables incoming without exponential backoff.
+    pause.Resume();
+    True(!pause.IsPaused);
+    PushIncomingFrames(feed, PcmFrame(2400), 3);
+    string secondId = await second.TaskId();
+    Equal(2, Volatile.Read(ref connections));
+    second.Event("task-started", secondId);
+    second.Sentence(secondId, 1, "Resumed", end: true);
+    IncomingTranslation? translated = null;
+    while ((translated = speech.TakeNext()) is null) await Task.Delay(10, stop.Token);
+    Equal("恢复成功", translated.Text);
+    True(logs.All(line => !line.Contains("来话识别：")));
+
+    stop.Cancel();
+    _ = await ThrowsAsync<OperationCanceledException>(() => work);
+}
+
+static async Task AsrConcurrentAndFinalHedging()
+{
+    // 1. Concurrent startup hedge keeps attempt 0 alive so if attempt 0 responds first after hedge starts, attempt 0 wins.
+    using (var primarySlowStart = new FakeSocket())
+    using (var backupSlowStart = new FakeSocket())
+    {
+        int connections = 0;
+        var asr = new BailianClient((_, _) => Task.FromResult<WebSocket>(Interlocked.Increment(ref connections) == 1 ? primarySlowStart : backupSlowStart),
+            startupTimeout: TimeSpan.FromSeconds(2), startupRetryAfter: TimeSpan.FromMilliseconds(80), finalHedgeAfter: Timeout.InfiniteTimeSpan);
+        var audio = Channel.CreateUnbounded<byte[]>();
+        audio.Writer.TryWrite([0xAA, 0xBB]);
+        audio.Writer.TryComplete();
+        var work = asr.RecognizeAsync(CloudSettings(), audio.Reader.ReadAllAsync(), CancellationToken.None);
+        string id0 = await primarySlowStart.TaskId();
+        _ = await backupSlowStart.TaskId(); // Backup launched concurrently without killing attempt 0!
+        primarySlowStart.Event("task-started", id0);
+        Equal((WebSocketMessageType.Binary, "AABB"), await primarySlowStart.SentHex());
+        _ = await primarySlowStart.SentText(); // finish-task
+        for (int i = 0; i < 50 && backupSlowStart.State != WebSocketState.Aborted; i++) await Task.Delay(10);
+        Equal(WebSocketState.Aborted, backupSlowStart.State);
+        primarySlowStart.Sentence(id0, 1, "主连接胜出", end: true);
+        primarySlowStart.Event("task-finished", id0);
+        Equal("主连接胜出", await work);
+    }
+
+    // 2. Post-release final hedge: primary starts fast, receives all audio + finish-task, then stalls -> backup replays PCM and wins!
+    using (var stalledFinal = new FakeSocket())
+    using (var fastReplay = new FakeSocket())
+    {
+        int connections = 0;
+        var logs = new List<string>();
+        var asr = new BailianClient((_, _) => Task.FromResult<WebSocket>(Interlocked.Increment(ref connections) == 1 ? stalledFinal : fastReplay),
+            log: logs.Add, finalHedgeAfter: TimeSpan.FromMilliseconds(90));
+        byte[] part1 = Enumerable.Range(0, 3200).Select(i => (byte)(i % 251)).ToArray();
+        byte[] part2 = [0xDE, 0xAD, 0xBE, 0xEF];
+        var audio = Channel.CreateUnbounded<byte[]>();
+        audio.Writer.TryWrite(part1);
+        audio.Writer.TryWrite(part2);
+        audio.Writer.TryComplete();
+        var work = asr.RecognizeAsync(CloudSettings(), audio.Reader.ReadAllAsync(), CancellationToken.None);
+
+        string id0 = await stalledFinal.TaskId();
+        stalledFinal.Event("task-started", id0);
+        Equal((WebSocketMessageType.Binary, Convert.ToHexString(part1)), await stalledFinal.SentHex());
+        Equal((WebSocketMessageType.Binary, "DEADBEEF"), await stalledFinal.SentHex());
+        using (var finish0 = JsonDocument.Parse(await stalledFinal.SentText()))
+            Equal("finish-task", finish0.RootElement.GetProperty("header").GetProperty("action").GetString());
+
+        // Primary stalls after finish-task; backup automatically opens and replays all recorded PCM.
+        string id1 = await fastReplay.TaskId();
+        fastReplay.Event("task-started", id1);
+        Equal((WebSocketMessageType.Binary, Convert.ToHexString(part1)), await fastReplay.SentHex());
+        Equal((WebSocketMessageType.Binary, "DEADBEEF"), await fastReplay.SentHex());
+        using (var finish1 = JsonDocument.Parse(await fastReplay.SentText()))
+            Equal("finish-task", finish1.RootElement.GetProperty("header").GetProperty("action").GetString());
+        fastReplay.Sentence(id1, 1, "备用识别结果。", end: true);
+        fastReplay.Event("task-finished", id1);
+
+        Equal("备用识别结果。", await work);
+        Equal(2, Volatile.Read(ref connections));
+        Equal(WebSocketState.Aborted, stalledFinal.State);
+        True(logs.Any(line => line.Contains("备用识别已率先返回结果")));
+    }
+
+    // 3. Post-release final hedge: primary finishes right after backup starts -> primary still wins and backup is aborted.
+    using (var latePrimary = new FakeSocket())
+    using (var unusedBackup = new FakeSocket())
+    {
+        int connections = 0;
+        var asr = new BailianClient((_, _) => Task.FromResult<WebSocket>(Interlocked.Increment(ref connections) == 1 ? latePrimary : unusedBackup),
+            finalHedgeAfter: TimeSpan.FromMilliseconds(80));
+        var audio = Channel.CreateUnbounded<byte[]>();
+        audio.Writer.TryWrite([0x01, 0x02]);
+        audio.Writer.TryComplete();
+        var work = asr.RecognizeAsync(CloudSettings(), audio.Reader.ReadAllAsync(), CancellationToken.None);
+        string id0 = await latePrimary.TaskId();
+        latePrimary.Event("task-started", id0);
+        _ = await latePrimary.SentHex();
+        _ = await latePrimary.SentText();
+        _ = await unusedBackup.TaskId(); // Backup started
+        latePrimary.Sentence(id0, 1, "主识别稍慢但先完成", end: true);
+        latePrimary.Event("task-finished", id0);
+        Equal("主识别稍慢但先完成", await work);
+        Equal(WebSocketState.Aborted, unusedBackup.State);
     }
 }
 

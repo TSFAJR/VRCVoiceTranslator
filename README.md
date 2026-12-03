@@ -89,7 +89,7 @@ SteamVR 未启动时，键盘热键、识别、翻译和 Chatbox 仍可工作。
 | `incomingStrongerNoiseFilter` | `false`。开启后加强来话底噪过滤 |
 | `incomingSentenceSilenceMs` | `300`。来话断句用的静音间隔，范围 200–6000 毫秒 |
 | `keyboardVirtualKey` | `119`（`F8`），Windows 虚拟键码的十进制值 |
-| `vrBinding`, `experimentalVrInputOverride` | `"chord"`, `false`。双动作模式为 `"twoActions"` |
+| `vrBinding`, `launchWithSteamVr`, `experimentalVrInputOverride` | `"chord"`, `false`, `false`。双动作模式为 `"twoActions"`；`launchWithSteamVr` 为 `true` 时随 SteamVR 自动启动 |
 | `maxRecordingSeconds` | `12`，范围 1–60 秒 |
 | `bailianWorkspaceId`, `bailianRegion` | `""`, `"beijing"`。新加坡为 `"singapore"` |
 | `bailianApiKey`, `deepLApiKey` | 两把 Key 初始留空。Qwen-MT 使用百炼 API Key |

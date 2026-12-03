@@ -29,19 +29,11 @@ internal sealed partial class DesktopRuntime : IDisposable
     private readonly SubtitlePresentation subtitles = new();
     private readonly BailianClient asr;
     private readonly BailianTtsClient tts = new();
-    private readonly HttpClient http = new(new SocketsHttpHandler
-    {
-        AllowAutoRedirect = false,
-        PooledConnectionIdleTimeout = TimeSpan.FromSeconds(45),
-        PooledConnectionLifetime = TimeSpan.FromMinutes(10),
-        ConnectTimeout = TimeSpan.FromSeconds(2),
-        KeepAlivePingPolicy = HttpKeepAlivePingPolicy.WithActiveRequests,
-        KeepAlivePingDelay = TimeSpan.FromSeconds(15),
-        KeepAlivePingTimeout = TimeSpan.FromSeconds(5),
-        EnableMultipleHttp2Connections = true
-    })
-    { Timeout = Timeout.InfiniteTimeSpan };
+    private readonly HttpClient http = CreateHttpClient();
+    private readonly HttpClient incomingHttp = CreateHttpClient();
     private readonly TranslationClient translate;
+    private readonly TranslationClient incomingTranslate;
+    private readonly IncomingPauseGate incomingPause = new();
     private readonly ActivityLog log;
     private readonly SteamVr vr;
     private readonly Thread worker;
@@ -74,10 +66,24 @@ internal sealed partial class DesktopRuntime : IDisposable
         settings = initial;
         asr = new(log: log.Write);
         translate = new(http);
-        vr = new(log.Write);
+        incomingTranslate = new(incomingHttp);
+        vr = new(log.Write, message => ReportError(new ServiceException(message), "SteamVR"));
         worker = new Thread(Run) { IsBackground = true, Name = "VRC SteamVR/Input" };
         worker.Start();
     }
+
+    private static HttpClient CreateHttpClient() => new(new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false,
+        PooledConnectionIdleTimeout = TimeSpan.FromSeconds(45),
+        PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+        ConnectTimeout = TimeSpan.FromSeconds(2),
+        KeepAlivePingPolicy = HttpKeepAlivePingPolicy.WithActiveRequests,
+        KeepAlivePingDelay = TimeSpan.FromSeconds(15),
+        KeepAlivePingTimeout = TimeSpan.FromSeconds(5),
+        EnableMultipleHttp2Connections = true
+    })
+    { Timeout = Timeout.InfiniteTimeSpan };
 
     public Settings Current => Volatile.Read(ref settings);
     public DesktopStatus Status => Volatile.Read(ref status);
@@ -126,6 +132,7 @@ internal sealed partial class DesktopRuntime : IDisposable
         long started = Stopwatch.GetTimestamp();
         TranslationBatch batch;
         long? generation = null;
+        incomingPause.Pause();
         try
         {
             generation = snapshot.Speech.Enabled ? await ReserveManualSpeechAsync(snapshot, cancellation).ConfigureAwait(false) : null;
@@ -139,6 +146,7 @@ internal sealed partial class DesktopRuntime : IDisposable
             if (generation is { } failedTicket) Post(() => DiscardPreparedSpeech(failedTicket));
             batch = new([], [$"翻译请求失败（{error.GetType().Name}）。"]);
         }
+        finally { incomingPause.Resume(); }
         cancellation.ThrowIfCancellationRequested();
         double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
 
@@ -242,6 +250,7 @@ internal sealed partial class DesktopRuntime : IDisposable
         {
             StopTest();
             InterruptSpeech();
+            incomingPause.Dispose();
             StopIncoming("已关闭");
             active?.Cancel();
             WaitForShutdown(micTest);
@@ -278,6 +287,7 @@ internal sealed partial class DesktopRuntime : IDisposable
             case TriggerCommand.Start:
                 StopTest();
                 InterruptSpeech();
+                incomingPause.Pause();
                 subtitles.ClearOutgoing();
                 long generation = speechGeneration;
                 activeSpeechGeneration = generation;
@@ -423,7 +433,7 @@ internal sealed partial class DesktopRuntime : IDisposable
         try
         {
             var current = Current with { IncomingPlaybackDeviceId = playbackDeviceId, IncomingStrongerNoiseFilter = strongerNoiseFilter };
-            incoming = IncomingListener.Start(current, asr, translate, log.Write, () => Current);
+            incoming = IncomingListener.Start(current, asr, incomingTranslate, log.Write, () => Current, incomingPause);
             SetIncomingStatus(true, "正在启动");
             log.Write("已开启来话翻译。");
         }
@@ -498,6 +508,7 @@ internal sealed partial class DesktopRuntime : IDisposable
         using var finished = active!;
         active = null;
         gate.Complete();
+        incomingPause.Resume();
         try
         {
             var take = finished.Work.GetAwaiter().GetResult();
@@ -641,8 +652,10 @@ internal sealed partial class DesktopRuntime : IDisposable
         exiting.Cancel();
         worker.Join();
         controlSignal.Dispose();
+        incomingPause.Dispose();
         exiting.Dispose();
         http.Dispose();
+        incomingHttp.Dispose();
     }
 
     [LibraryImport("user32.dll")]

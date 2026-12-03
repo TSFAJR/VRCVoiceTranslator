@@ -38,6 +38,7 @@ internal sealed class SettingsWindow : Form
     private readonly SettingsButton micTest = MakeButton("测试电平");
     private readonly TextBox hotkey = Entry("键盘热键", readOnly: true);
     private readonly ComboBox vrMode = DropDown("SteamVR 触发", "原生组合键", "双动作同时按住");
+    private readonly SettingsSwitch launchWithSteamVr = new("跟随 SteamVR 启动");
     private readonly CheckBox overrideInput = new() { Text = "使用 SteamVR 实验性输入覆盖" };
     private readonly NumericUpDown maxRecording = Number("录音上限", 1, 60, unit: " 秒");
     private readonly TextBox workspaceId = Entry("百炼 Workspace ID");
@@ -330,7 +331,7 @@ internal sealed class SettingsWindow : Form
         var minimum = SizeFromClientSize(new Size(ScalePixels(878), ScalePixels(404)));
         MinimumSize = new Size(Math.Min(area.Width, minimum.Width), Math.Min(area.Height, minimum.Height));
         viewport.AutoScrollMinSize = new Size(ScalePixels(626), 0);
-        pages[0].Height = ScalePixels(advancedExpanded ? 385 : 328);
+        pages[0].Height = ScalePixels(advancedExpanded ? 449 : 392);
         pages[1].Height = ScalePixels(IncomingCardTop + IncomingCardHeight);
         pages[2].Height = ScalePixels(360);
         pages[3].Height = ScalePixels(402);
@@ -352,7 +353,8 @@ internal sealed class SettingsWindow : Form
         var page = new SettingsPage();
         var mic = AddCard(page, 0, 0, 357, 270);
         var trigger = AddCard(page, 373, 0, 357, 270);
-        var advancedCard = AddCard(page, 0, 284, 730, 44);
+        var startupCard = AddCard(page, 0, 284, 730, 52);
+        var advancedCard = AddCard(page, 0, 348, 730, 44);
 
         mic.Place(Caption("麦克风"), 16, 14, 325, 24);
         mic.Place(new ComboFrame(microphones), 16, 46, 200, 33);
@@ -390,6 +392,10 @@ internal sealed class SettingsWindow : Form
         trigger.Place(Caption("录音上限"), 16, 183, 325, 25);
         trigger.Place(new NumberFrame(maxRecording), 16, 215, 117, 32);
 
+        startupCard.Place(Caption("跟随 SteamVR 启动"), 16, 11, 148, 30);
+        startupCard.Place(launchWithSteamVr, 167, 11, 52, 30);
+        startupCard.Place(Hint("SteamVR 启动时自动运行本工具；未连接 SteamVR 时将在下次连接后生效。"), 232, 11, 482, 30);
+
         var advanced = MakeButton("高级设置", SettingsButtonStyle.Plain, SettingsGlyph.Chevron);
         advancedCard.Place(advanced, 13, 5, 106, 34);
         advancedCard.Place(overrideInput, 20, 43, 350, 26).Visible = false;
@@ -400,8 +406,8 @@ internal sealed class SettingsWindow : Form
             advancedExpanded = !advancedExpanded;
             advanced.SetGlyph(advancedExpanded ? SettingsGlyph.Down : SettingsGlyph.Chevron);
             overrideInput.Visible = note.Visible = advancedExpanded;
-            page.MoveControl(advancedCard, 284, advancedExpanded ? 101 : 44);
-            page.Height = ScalePixels(advancedExpanded ? 385 : 328);
+            page.MoveControl(advancedCard, 348, advancedExpanded ? 101 : 44);
+            page.Height = ScalePixels(advancedExpanded ? 449 : 392);
             if (advancedExpanded) viewport.ScrollControlIntoView(note);
         };
         return page;
@@ -787,6 +793,7 @@ internal sealed class SettingsWindow : Form
         key = settings.KeyboardVirtualKey;
         hotkey.Text = ((Keys)key).ToString();
         vrMode.SelectedIndex = (int)settings.VrBinding;
+        launchWithSteamVr.Checked = settings.LaunchWithSteamVr;
         overrideInput.Checked = settings.ExperimentalVrInputOverride;
         maxRecording.Value = settings.MaxRecordingSeconds;
         workspaceId.Text = settings.BailianWorkspaceId;
@@ -852,6 +859,7 @@ internal sealed class SettingsWindow : Form
                 Window = currentLayout,
                 Appearance = appearance.SelectedMode,
                 MicrophoneId = SelectedMicrophone, KeyboardVirtualKey = key, VrBinding = (VrBindingMode)vrMode.SelectedIndex,
+                LaunchWithSteamVr = launchWithSteamVr.Checked,
                 IncomingPlaybackDeviceId = IncomingLoopbackCapture.UsesProcessLoopback ? runtime.Current.IncomingPlaybackDeviceId : SelectedPlayback,
                 IncomingStrongerNoiseFilter = incomingNoiseFilter.Checked,
                 IncomingSentenceSilenceMs = (int)incomingSentenceSilence.Value,

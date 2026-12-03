@@ -9,17 +9,24 @@ public sealed class TerminologySettings
 {
     public const int MaxContextCharacters = 200;
     public const int MaxTermsPerRequest = 8;
+    private static readonly char[] MultiPatternSeparators = [',', '，', ';', '；', '、'];
+    private static readonly Dictionary<char, RecognitionCorrection[]> BuiltinCorrectionsByInitial =
+        BuildIndex(BuiltinCorrectionDictionary.Rules);
+    private static readonly Dictionary<char, RecognitionCorrection[]> EmptyCorrectionsByInitial = [];
+
     public static TerminologySettings Empty { get; } = new();
 
     private readonly Dictionary<char, RecognitionCorrection[]> correctionsByInitial;
     private readonly Dictionary<string, TranslationTerm[]> termsByLanguage;
 
     public TerminologySettings(string? context = null, IReadOnlyList<RecognitionCorrection>? corrections = null,
-        IReadOnlyList<TranslationTerm>? terms = null)
+        IReadOnlyList<TranslationTerm>? terms = null, bool useBuiltinCorrections = true)
     {
         Context = (context ?? "").Trim().ReplaceLineEndings("\n");
         if (Context.EnumerateRunes().Count() > MaxContextCharacters)
             throw new FormatException($"识别上下文最多 {MaxContextCharacters} 字。");
+
+        UseBuiltinCorrections = useBuiltinCorrections;
 
         var seenCorrections = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         Corrections = Array.AsReadOnly((corrections ?? []).Select(item =>
@@ -29,8 +36,7 @@ public sealed class TerminologySettings
             if (!seenCorrections.Add(from)) throw new FormatException("同一个误识别词只能设置一条纠错规则。");
             return new RecognitionCorrection(from, to);
         }).ToArray());
-        correctionsByInitial = Corrections.GroupBy(item => char.ToUpperInvariant(item.From[0]))
-            .ToDictionary(group => group.Key, group => group.OrderByDescending(item => item.From.Length).ToArray());
+        correctionsByInitial = BuildEffectiveIndex(Corrections, UseBuiltinCorrections);
 
         var seenTerms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         Terms = Array.AsReadOnly((terms ?? []).Select(item =>
@@ -48,11 +54,12 @@ public sealed class TerminologySettings
     public string Context { get; }
     public IReadOnlyList<RecognitionCorrection> Corrections { get; }
     public IReadOnlyList<TranslationTerm> Terms { get; }
+    public bool UseBuiltinCorrections { get; }
 
     public string Correct(string text, out int count)
     {
         count = 0;
-        if (correctionsByInitial.Count == 0) return text;
+        if (text.Length == 0 || correctionsByInitial.Count == 0) return text;
         StringBuilder? result = null;
         int copied = 0;
         for (int offset = 0; offset < text.Length; offset++)
@@ -62,16 +69,90 @@ public sealed class TerminologySettings
             {
                 if (!text.AsSpan(offset).StartsWith(rule.From, StringComparison.OrdinalIgnoreCase) ||
                     !HasBoundaries(text, offset, rule.From)) continue;
+                int end = offset + rule.From.Length;
+                if (text.AsSpan(offset, rule.From.Length).SequenceEqual(rule.To.AsSpan()))
+                {
+                    offset = end - 1;
+                    break;
+                }
                 result ??= new StringBuilder(text.Length);
                 result.Append(text.AsSpan(copied, offset - copied)).Append(rule.To);
-                copied = offset + rule.From.Length;
-                offset = copied - 1;
+                copied = end;
+                offset = end - 1;
                 count++;
                 break;
             }
         }
         return result is null ? text : result.Append(text.AsSpan(copied)).ToString();
     }
+
+    public static IReadOnlyList<RecognitionCorrection> ParseCorrectionLines(IEnumerable<string> lines)
+    {
+        var rules = new List<RecognitionCorrection>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int lineNumber = 0;
+        foreach (string rawLine in lines)
+        {
+            lineNumber++;
+            if (string.IsNullOrWhiteSpace(rawLine)) continue;
+            string[] row = !rawLine.Contains('\t') ? rawLine.Split('→', 2) : rawLine.Split('\t');
+            if (row.Length != 2 || string.IsNullOrWhiteSpace(row[0]) || string.IsNullOrWhiteSpace(row[1]))
+                throw new FormatException($"识别纠错第 {lineNumber} 行格式无效。请按页面示例填写。");
+
+            string to = Phrase(row[1], "正确写法");
+            string[] patterns = row[0].Split(MultiPatternSeparators, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            if (patterns.Length == 0)
+                throw new FormatException($"识别纠错第 {lineNumber} 行格式无效。请按页面示例填写。");
+
+            foreach (string pattern in patterns)
+            {
+                string from = Phrase(pattern, "误识别");
+                if (!seen.Add(from))
+                    throw new FormatException($"识别纠错第 {lineNumber} 行包含重复的误识别词「{from}」。");
+                rules.Add(new RecognitionCorrection(from, to));
+            }
+        }
+        return rules;
+    }
+
+    public static string[] FormatCorrectionLines(IReadOnlyList<RecognitionCorrection> corrections)
+    {
+        if (corrections.Count == 0) return [];
+        var order = new List<string>();
+        var grouped = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        foreach (var rule in corrections)
+        {
+            if (!grouped.TryGetValue(rule.To, out var patterns))
+            {
+                patterns = [];
+                grouped[rule.To] = patterns;
+                order.Add(rule.To);
+            }
+            patterns.Add(rule.From);
+        }
+        return order.Select(to => $"{string.Join("、", grouped[to])} → {to}").ToArray();
+    }
+
+    private static Dictionary<char, RecognitionCorrection[]> BuildEffectiveIndex(
+        IReadOnlyList<RecognitionCorrection> userCorrections, bool useBuiltinCorrections)
+    {
+        if (!useBuiltinCorrections)
+            return userCorrections.Count == 0 ? EmptyCorrectionsByInitial : BuildIndex(userCorrections);
+        if (userCorrections.Count == 0)
+            return BuiltinCorrectionsByInitial;
+
+        var merged = new Dictionary<string, RecognitionCorrection>(
+            BuiltinCorrectionDictionary.Rules.Count + userCorrections.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var rule in BuiltinCorrectionDictionary.Rules)
+            merged[rule.From] = rule;
+        foreach (var rule in userCorrections)
+            merged[rule.From] = rule;
+        return BuildIndex(merged.Values);
+    }
+
+    private static Dictionary<char, RecognitionCorrection[]> BuildIndex(IEnumerable<RecognitionCorrection> rules) =>
+        rules.GroupBy(item => char.ToUpperInvariant(item.From[0]))
+            .ToDictionary(group => group.Key, group => group.OrderByDescending(item => item.From.Length).ToArray());
 
     public IReadOnlyList<TranslationTerm> MatchTerms(string text, string targetLanguage)
     {
