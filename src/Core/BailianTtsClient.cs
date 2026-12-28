@@ -87,7 +87,7 @@ public sealed class BailianTtsClient(Func<Settings, CancellationToken, Task<WebS
     public PreparedSocket? Prepare(Settings settings)
     {
         if (!settings.Speech.Enabled || BailianEndpoints.ConfigurationError(settings) is not null ||
-            string.IsNullOrWhiteSpace(settings.Speech.SelectMode().Voice)) return null;
+            string.IsNullOrWhiteSpace(settings.Speech.SelectMode(settings.SourceLanguage).Voice)) return null;
         return new PreparedSocket(cancellation => open(settings, cancellation));
     }
 
@@ -95,7 +95,7 @@ public sealed class BailianTtsClient(Func<Settings, CancellationToken, Task<WebS
         CancellationToken cancellation, SpeechTag? tag = null, PreparedSocket? prepared = null, Action<bool>? onConnected = null)
     {
         if (BailianEndpoints.ConfigurationError(settings) is { } configurationError) throw new ServiceException(configurationError);
-        var mode = settings.Speech.SelectMode();
+        var mode = settings.Speech.SelectMode(settings.SourceLanguage);
         if (string.IsNullOrWhiteSpace(mode.Voice)) throw new ServiceException("请填写当前播报模式的音色 ID。");
         if (string.IsNullOrWhiteSpace(text) || text.Length > MaxTextLength) throw new ServiceException($"待播报文本为空或超过 {MaxTextLength} 字符。");
 
@@ -122,8 +122,9 @@ public sealed class BailianTtsClient(Func<Settings, CancellationToken, Task<WebS
                 var parameters = new Dictionary<string, object>
                 {
                     ["text_type"] = "PlainText", ["voice"] = mode.Voice, ["format"] = "pcm", ["sample_rate"] = SampleRate,
-                    ["rate"] = settings.Speech.Rate, ["language_hints"] = new[] { mode.Language }
+                    ["rate"] = settings.Speech.Rate
                 };
+                if (!string.IsNullOrEmpty(mode.Language)) parameters["language_hints"] = new[] { mode.Language };
                 if (tag?.Instruction(mode.Language) is { } instruction) parameters["instruction"] = instruction;
                 await SendJsonAsync(socket, "run-task", id, new
                 {

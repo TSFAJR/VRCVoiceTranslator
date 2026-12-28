@@ -42,6 +42,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Translated TTS starts on target completion and reports skips", SpeechTranslationSelection),
     ("Chatbox sample via real UDP and Unicode clipping", ChatboxPacket),
     ("Manual Chatbox text preserves line breaks and room for translations", ManualChatboxPacket),
+    ("Chatbox modes filter content and split long messages cleanly", ChatboxModesAndSplitting),
+    ("Chatbox dispatcher paces chunks at 1.5s and replaces stale messages", ChatboxDispatcherPacing),
     ("Subtitle replacement, new expiry and empty translation", SubtitleTiming),
     ("Overlay retry preserves fresh subtitles and discards expired ones", SubtitleRetryTiming),
     ("Incoming subtitle keeps the latest complete sentence and respects outgoing priority", IncomingSubtitleTiming),
@@ -53,7 +55,12 @@ var tests = new (string Name, Func<Task> Run)[]
     ("TTS pre-connect reuses open socket, falls back on stale close, and cleans up unused", TtsPreconnect),
     ("ASR startup retry preserves audio and translation retries transient transport drops", StartupAndTransportRetries),
     ("Incoming speech yields immediately to outgoing priority and resumes without backoff", IncomingYieldsToOutgoingPriority),
-    ("ASR concurrent startup and post-release final hedging beat stalled nodes", AsrConcurrentAndFinalHedging)
+    ("ASR concurrent startup and post-release final hedging beat stalled nodes", AsrConcurrentAndFinalHedging),
+    ("AppVersion parses and compares RC and stable versions correctly", AppVersionParsingAndComparison),
+    ("GitHubReleaseUpdater checks latest release, verifies redirects and SHA-256", GitHubUpdaterCheckAndDownload),
+    ("Dynamic speech languages track target/source and support all 16 voice languages", DynamicSpeechLanguagesAndVoices),
+    ("ASR sends near/far VAD model with heartbeat and translation carries sliding context", AsrVadAndTranslationContext),
+    ("ActivityLog rotates by size, cleans expired/oversized files, caps history, and clears cleanly", ActivityLogBoundsAndCleanup)
 };
 int failures = 0;
 foreach (var test in tests)
@@ -1313,6 +1320,110 @@ static Task IncomingSubtitleTiming()
     subtitles.ReplaceIncoming("被清除", TimeSpan.FromSeconds(10), 3, 23);
     subtitles.ClearIncoming();
     Equal<string?>(null, subtitles.TextAt(TimeSpan.FromSeconds(11), settings));
+
+    // Rolling stack keeps up to 3 unexpired sentences, oldest muted on top, newest bright on bottom.
+    subtitles.ReplaceIncoming("第一句", TimeSpan.FromSeconds(12), 4, 30);
+    subtitles.ReplaceIncoming("第二句", TimeSpan.FromSeconds(13), 4, 31);
+    subtitles.ReplaceIncoming("第三句", TimeSpan.FromSeconds(14), 4, 32);
+    var three = subtitles.DisplayAt(TimeSpan.FromSeconds(14.5), showOriginal: true);
+    Equal(3, three.Lines.Count);
+    Equal("对方：第一句", three.Lines[0].Text);
+    True(three.Lines[0].IsMuted);
+    Equal("对方：第二句", three.Lines[1].Text);
+    True(three.Lines[1].IsMuted);
+    Equal("对方：第三句", three.Lines[2].Text);
+    True(!three.Lines[2].IsMuted);
+    Equal<long?>(32, subtitles.MarkShown(TimeSpan.FromSeconds(14.5), 4));
+
+    // Fourth sentence trims oldest so at most 3 sentences remain visible.
+    subtitles.ReplaceIncoming("第四句", TimeSpan.FromSeconds(15), 4, 33);
+    var capped = subtitles.DisplayAt(TimeSpan.FromSeconds(15), showOriginal: true);
+    Equal(3, capped.Lines.Count);
+    Equal("对方：第二句\n对方：第三句\n对方：第四句", capped.CombinedText);
+
+    // Earlier sentences expire independently without clearing newer ones.
+    var afterExpiry = subtitles.DisplayAt(TimeSpan.FromSeconds(17.5), showOriginal: true);
+    Equal(2, afterExpiry.Lines.Count);
+    Equal("对方：第三句\n对方：第四句", afterExpiry.CombinedText);
+    Equal<string?>(null, subtitles.TextAt(TimeSpan.FromSeconds(19), settings));
+
+    // TextAt with disabled VR settings still clears; DisplayAt respects independent surface state.
+    subtitles.ReplaceIncoming("独立显示", TimeSpan.FromSeconds(20), 3, 40);
+    Equal(1, subtitles.DisplayAt(TimeSpan.FromSeconds(20.5), showOriginal: false).Lines.Count);
+    return Task.CompletedTask;
+}
+
+static Task ChatboxModesAndSplitting()
+{
+    var sample = Chatbox.Example;
+    Equal("今晚要不要一起去看海？", Chatbox.Format(sample, ChatboxContentMode.OriginalOnly));
+    Equal("Want to go see the ocean together tonight?\n今夜、一緒に海を見に行かない？",
+        Chatbox.Format(sample, ChatboxContentMode.TranslationOnly));
+    Equal(Chatbox.Format(sample), Chatbox.Format(sample, ChatboxContentMode.Bilingual));
+    Equal("", Chatbox.Format(new("无译文", []), ChatboxContentMode.TranslationOnly));
+    Equal(0, Chatbox.FormatChunks(new("无译文", []), ChatboxContentMode.TranslationOnly, splitLong: true).Count);
+
+    Equal("你好\nHello", Chatbox.FormatManual("你好", [new("EN-US", "Hello")], ChatboxContentMode.Bilingual));
+    Equal("Hello", Chatbox.FormatManual("你好", [new("EN-US", "Hello")], ChatboxContentMode.TranslationOnly));
+    Equal("你好", Chatbox.FormatManual("你好", [new("EN-US", "Hello")], ChatboxContentMode.OriginalOnly));
+
+    // Short message stays in a single chunk even when splitting is enabled.
+    var single = Chatbox.FormatChunks(sample, ChatboxContentMode.Bilingual, splitLong: true);
+    Equal(1, single.Count);
+    Equal(Chatbox.Format(sample), single[0]);
+
+    // Long message splits into multiple <=144 char chunks without dropping words.
+    string longEn = string.Join(' ', Enumerable.Repeat("hello", 60));
+    var split = Chatbox.FormatChunks(new("测试长句", [new("EN-US", longEn)]), ChatboxContentMode.TranslationOnly, splitLong: true);
+    True(split.Count is >= 2 and <= Chatbox.MaxSplitChunks);
+    foreach (string chunk in split)
+        True(chunk.Length is > 0 and <= Chatbox.MaxCharacters && chunk.Split('\n').Length <= Chatbox.MaxLines);
+
+    // Very long emoji sequence caps at MaxSplitChunks with ellipsis and never splits surrogate pairs.
+    const string family = "👩‍👩‍👧‍👦";
+    string hugeEmoji = string.Concat(Enumerable.Repeat(family, 180));
+    var capped = Chatbox.FormatChunks(new(hugeEmoji, []), ChatboxContentMode.OriginalOnly, splitLong: true);
+    Equal(Chatbox.MaxSplitChunks, capped.Count);
+    True(capped[^1].EndsWith('…'));
+    foreach (string chunk in capped)
+    {
+        True(chunk.Length <= Chatbox.MaxCharacters);
+        var glyphs = StringInfo.GetTextElementEnumerator(chunk);
+        while (glyphs.MoveNext())
+            if (glyphs.GetTextElement().Any(char.IsSurrogate)) Equal(family, glyphs.GetTextElement());
+    }
+    return Task.CompletedTask;
+}
+
+static Task ChatboxDispatcherPacing()
+{
+    var dispatcher = new ChatboxDispatcher(TimeSpan.FromMilliseconds(1500));
+    Equal(2, dispatcher.Enqueue(["第一条", "第二条"], 9000));
+    Equal(2, dispatcher.PendingCount);
+    True(dispatcher.TryDequeueReady(TimeSpan.FromSeconds(10), out var first));
+    Equal("第一条", first.Text);
+    Equal(1, first.ChunkIndex);
+    Equal(2, first.ChunkTotal);
+    Equal(1, dispatcher.PendingCount);
+
+    // Too soon: held back until 1.5s interval elapses.
+    True(!dispatcher.TryDequeueReady(TimeSpan.FromSeconds(11.4), out _));
+    Equal(1, dispatcher.PendingCount);
+
+    // New message replaces stale queued chunks before interval elapses.
+    Equal(1, dispatcher.Enqueue(["最新消息"], 9001, replaceQueued: true));
+    Equal(1, dispatcher.PendingCount);
+    True(!dispatcher.TryDequeueReady(TimeSpan.FromSeconds(11.49), out _));
+    True(dispatcher.TryDequeueReady(TimeSpan.FromSeconds(11.5), out var replaced));
+    Equal("最新消息", replaced.Text);
+    Equal(9001, replaced.Port);
+    Equal(1, replaced.ChunkIndex);
+    Equal(1, replaced.ChunkTotal);
+    Equal(0, dispatcher.PendingCount);
+
+    dispatcher.Enqueue(["会被清空"], 9000);
+    dispatcher.Clear();
+    Equal(0, dispatcher.PendingCount);
     return Task.CompletedTask;
 }
 
@@ -1408,9 +1519,23 @@ static Task ConfigRoundTrip()
     Equal(0, settings.Terminology.Terms.Count);
     True(settings.Terminology.UseBuiltinCorrections);
         Equal(300, settings.IncomingSentenceSilenceMs);
+        Equal(ChatboxContentMode.Bilingual, settings.ChatboxMode);
+        True(settings.ChatboxSplitLongMessages);
+        True(!settings.DesktopSubtitles.Enabled);
+        True(!settings.DesktopSubtitles.ClickThrough);
+        True(settings.DesktopSubtitles.ShowOriginal);
+        True(settings.AutoCheckUpdates);
+        Equal(18, settings.DesktopSubtitles.FontSize);
+        Equal(85, settings.DesktopSubtitles.OpacityPercent);
+        Equal(640, settings.DesktopSubtitles.Width);
+        _ = Throws<FormatException>(() => (settings with { DesktopSubtitles = new() { FontSize = 11 } }).Validate());
+        _ = Throws<FormatException>(() => (settings with { DesktopSubtitles = new() { OpacityPercent = 10 } }).Validate());
+        _ = Throws<FormatException>(() => (settings with { DesktopSubtitles = new() { Width = 200 } }).Validate());
         _ = Throws<FormatException>(() => (settings with { IncomingSentenceSilenceMs = 199 }).Validate());
         _ = Throws<FormatException>(() => (settings with { IncomingSentenceSilenceMs = 6001 }).Validate());
-        store.Save(settings with { Appearance = AppearanceMode.Dark, LaunchWithSteamVr = true, BailianApiKey = "one", DeepLApiKey = "two:fx", TargetLanguages = ["ja", "en-us"],
+        store.Save(settings with { Appearance = AppearanceMode.Dark, LaunchWithSteamVr = true, AutoCheckUpdates = false, BailianApiKey = "one", DeepLApiKey = "two:fx", TargetLanguages = ["ja", "en-us"],
+            ChatboxMode = ChatboxContentMode.TranslationOnly, ChatboxSplitLongMessages = false,
+            DesktopSubtitles = new() { Enabled = true, ClickThrough = true, ShowOriginal = false, FontSize = 22, OpacityPercent = 75, Width = 720, X = 120, Y = 800 },
             IncomingPlaybackDeviceId = "example-render-endpoint", IncomingStrongerNoiseFilter = true, IncomingSentenceSilenceMs = 225,
             RecognitionHotwordsEnabled = false, RecognitionHotwords = RecognitionVocabulary.ParseLines(["模型\t5", "Kipfel\t50"]),
             Terminology = new("VRChat 术语", [new("全锥", "全追")], [new("全追", "en-us", "full-body tracking")], useBuiltinCorrections: false),
@@ -1424,8 +1549,20 @@ static Task ConfigRoundTrip()
         True(raw.Contains("\"appearance\": \"dark\""));
         True(raw.Contains("\"launchWithSteamVr\": true"));
         True(store.Load().LaunchWithSteamVr);
+        True(!store.Load().AutoCheckUpdates);
         Equal(AppearanceMode.Dark, store.Load().Appearance);
         File.WriteAllText(store.Path, raw.Replace("\"appearance\": \"dark\"", "\"appearance\": \"light\""));
+        Equal(AppearanceMode.Light, store.Load().Appearance);
+        Equal(ChatboxContentMode.TranslationOnly, store.Load().ChatboxMode);
+        True(!store.Load().ChatboxSplitLongMessages);
+        Equal(new DesktopSubtitleSettings { Enabled = true, ClickThrough = true, ShowOriginal = false, FontSize = 22, OpacityPercent = 75, Width = 720, X = 120, Y = 800 },
+            store.Load().DesktopSubtitles);
+        store.SaveDesktopSubtitlePosition(240, 680);
+        Equal(new DesktopSubtitleSettings { Enabled = true, ClickThrough = true, ShowOriginal = false, FontSize = 22, OpacityPercent = 75, Width = 720, X = 240, Y = 680 },
+            store.Load().DesktopSubtitles);
+        store.SaveDesktopSubtitlePosition(null, null);
+        Equal<int?>(null, store.Load().DesktopSubtitles.X);
+        Equal<int?>(null, store.Load().DesktopSubtitles.Y);
         Equal(AppearanceMode.Light, store.Load().Appearance);
         Equal("JA,EN-US", string.Join(',', store.Load().TargetLanguages));
         Equal("example-render-endpoint", store.Load().IncomingPlaybackDeviceId);
@@ -1822,6 +1959,406 @@ static async Task AsrConcurrentAndFinalHedging()
     }
 }
 
+static Task AppVersionParsingAndComparison()
+{
+    True(AppVersion.Parse("v1.0.0rc2") < AppVersion.Parse("v1.0.0rc3"));
+    True(AppVersion.Parse("1.0.0rc3") < AppVersion.Parse("1.0.0rc10"));
+    True(AppVersion.Parse("1.0.0-rc10") < AppVersion.Parse("1.0.0"));
+    True(AppVersion.Parse("1.0.0") < AppVersion.Parse("1.0.1"));
+    True(AppVersion.Parse("1.0.9") < AppVersion.Parse("2.0.0"));
+    Equal(AppVersion.Parse("1.0.0-rc3+abc123"), AppVersion.Parse("v1.0.0rc3"));
+    Equal("1.0.0rc3", AppVersion.Parse("1.0.0-rc3").ToString());
+    Equal("1.0.0", AppVersion.Parse("v1.0.0").ToString());
+    True(!AppVersion.TryParse("not-a-version", out _));
+    True(!AppVersion.TryParse("1.0", out _));
+    True(!AppVersion.TryParse("", out _));
+    return Task.CompletedTask;
+}
+
+static async Task GitHubUpdaterCheckAndDownload()
+{
+    byte[] payload = Encoding.UTF8.GetBytes("fake-installer-binary-content");
+    string expectedHash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(payload));
+    string releaseJson = JsonSerializer.Serialize(new
+    {
+        tag_name = "v1.0.0rc4",
+        name = "VRChat 语音翻译 1.0.0rc4",
+        body = "新增桌面悬浮字幕与自动更新",
+        html_url = "https://github.com/TSFAJR/VRCVoiceTranslator/releases/tag/v1.0.0rc4",
+        assets = new[]
+        {
+            new
+            {
+                name = "VRCVoiceTranslator-Portable-1.0.0rc4-win-x64.zip",
+                size = 50000000L,
+                digest = "sha256:" + new string('0', 64),
+                browser_download_url = "https://github.com/TSFAJR/VRCVoiceTranslator/releases/download/v1.0.0rc4/VRCVoiceTranslator-Portable-1.0.0rc4-win-x64.zip"
+            },
+            new
+            {
+                name = "VRCVoiceTranslator-Setup-1.0.0rc4-win-x64.exe",
+                size = (long)payload.Length,
+                digest = "sha256:" + expectedHash,
+                browser_download_url = "https://github.com/TSFAJR/VRCVoiceTranslator/releases/download/v1.0.0rc4/VRCVoiceTranslator-Setup-1.0.0rc4-win-x64.exe"
+            }
+        }
+    });
+
+    int downloadHits = 0;
+    using var http = FakeHttp((request, _) =>
+    {
+        string url = request.RequestUri!.ToString();
+        if (url == GitHubReleaseUpdater.DefaultLatestReleaseUrl)
+        {
+            True(request.Headers.UserAgent.ToString().StartsWith("VRCVoiceTranslator/"));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(releaseJson, Encoding.UTF8, "application/json")
+            });
+        }
+        if (url.Contains("github.com/TSFAJR/VRCVoiceTranslator/releases/download/"))
+        {
+            var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+            redirect.Headers.Location = new Uri("https://objects.githubusercontent.com/assets/installer.exe");
+            return Task.FromResult(redirect);
+        }
+        if (url == "https://objects.githubusercontent.com/assets/installer.exe")
+        {
+            Interlocked.Increment(ref downloadHits);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(payload)
+            });
+        }
+        throw new InvalidOperationException($"Unexpected URL: {url}");
+    });
+
+    using var updater = new GitHubReleaseUpdater(http);
+    var check = await updater.CheckForUpdateAsync(AppVersion.Parse("1.0.0rc3"), CancellationToken.None);
+    True(check.HasUpdate);
+    Equal("1.0.0rc4", check.LatestVersion.ToString());
+    Equal("VRCVoiceTranslator-Setup-1.0.0rc4-win-x64.exe", check.Installer!.Name);
+    Equal(expectedHash, check.Installer.ExpectedSha256);
+
+    var same = await updater.CheckForUpdateAsync(AppVersion.Parse("1.0.0rc4"), CancellationToken.None);
+    True(!same.HasUpdate);
+
+    string tempDir = Path.Combine(Path.GetTempPath(), "vrc-update-test-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        var reported = new List<long>();
+        var progress = new SyncProgress<UpdateDownloadProgress>(p => reported.Add(p.BytesReceived));
+        string saved = await updater.DownloadInstallerAsync(check.Installer, tempDir, progress, CancellationToken.None);
+        True(File.Exists(saved));
+        Equal(payload.Length, new FileInfo(saved).Length);
+        Equal(1, downloadHits);
+        True(reported.Count > 0 && reported[^1] == payload.Length);
+
+        // Second download hits verified local cache without re-fetching.
+        string cached = await updater.DownloadInstallerAsync(check.Installer, tempDir, progress: null, CancellationToken.None);
+        Equal(saved, cached);
+        Equal(1, downloadHits);
+
+        // SHA-256 mismatch rejects and removes temporary file.
+        var badHashAsset = check.Installer with { Name = "BadHash.exe", ExpectedSha256 = new string('f', 64) };
+        _ = await ThrowsAsync<ServiceException>(() => updater.DownloadInstallerAsync(badHashAsset, tempDir, null, CancellationToken.None));
+        Equal(1, Directory.GetFiles(tempDir).Length);
+    }
+    finally
+    {
+        if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+    }
+
+    // Untrusted redirect host is rejected.
+    using var evilHttp = FakeHttp((_, _) =>
+    {
+        var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+        redirect.Headers.Location = new Uri("https://evil.example.com/payload.exe");
+        return Task.FromResult(redirect);
+    });
+    using var evilUpdater = new GitHubReleaseUpdater(evilHttp);
+    _ = await ThrowsAsync<ServiceException>(() => evilUpdater.CheckForUpdateAsync(AppVersion.Parse("1.0.0rc3"), CancellationToken.None));
+
+    // HTTP downgrade redirect is rejected.
+    using var httpDowngrade = FakeHttp((_, _) =>
+    {
+        var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+        redirect.Headers.Location = new Uri("http://api.github.com/repos/TSFAJR/VRCVoiceTranslator/releases/latest");
+        return Task.FromResult(redirect);
+    });
+    using var downgradeUpdater = new GitHubReleaseUpdater(httpDowngrade);
+    _ = await ThrowsAsync<ServiceException>(() => downgradeUpdater.CheckForUpdateAsync(AppVersion.Parse("1.0.0rc3"), CancellationToken.None));
+}
+
+static async Task DynamicSpeechLanguagesAndVoices()
+{
+    // All 16 Bailian TTS / cloning languages are present with unique flags, hint codes, names, and sample texts.
+    Equal(16, SpeechLanguages.All.Count);
+    Equal(16, SpeechLanguages.All.Select(info => info.HintCode).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+    var combinedFlags = SpeechLanguages.All.Aggregate(SpeechVoiceLanguages.None, (acc, info) => acc | info.Flag);
+    Equal(SpeechVoiceLanguages.All, combinedFlags);
+    Equal("全部 16 种语言", SpeechLanguages.FormatFlags(SpeechVoiceLanguages.All));
+    Equal("韩语", SpeechLanguages.FromTargetCode("KO")!.Name);
+    Equal("en", SpeechLanguages.FromTargetCode("EN-GB")!.HintCode);
+    Equal("pt", SpeechLanguages.FromTargetCode("PT-BR")!.HintCode);
+    Equal("tl", SpeechLanguages.FromTargetCode("FIL")!.HintCode);
+    Equal("zh", SpeechLanguages.FromTargetCode("ZH-HANT")!.HintCode);
+    True(SpeechLanguages.FromSourceLanguage(SourceLanguage.Auto) is null);
+    True(SpeechLanguages.FormatFlags(SpeechVoiceLanguages.Chinese | SpeechVoiceLanguages.Japanese) == "中文、日语");
+
+    // Unified voice + dynamic TargetLanguage (e.g. KO, TH) and Auto source omitting language_hints.
+    const string clonedId = "cloned-16-lang-voice";
+    var library = new[]
+    {
+        new SpeechVoiceChoice(clonedId, "复刻音色", SpeechVoiceLanguages.All),
+        new SpeechVoiceChoice("yuxiaoyun_v3.1", "于小云", SpeechVoiceLanguages.Chinese)
+    };
+    var koreanSpeech = new SpeechSettings
+    {
+        Enabled = true,
+        TargetLanguage = "ko",
+        Voice = clonedId,
+        Expression = "excited",
+        Voices = library
+    }.Validate();
+    Equal("KO", koreanSpeech.TargetLanguage);
+    Equal(clonedId, koreanSpeech.Voice);
+    var koMode = koreanSpeech.SelectMode(SourceLanguage.Chinese);
+    Equal(clonedId, koMode.Voice);
+    Equal("ko", koMode.Language);
+    Equal("KO", koMode.Target);
+
+    // Dynamic instruction wording follows selected language (KO) via TTS payload.
+    using (var koSocket = new FakeSocket())
+    {
+        var koTts = new BailianTtsClient((_, _) => Task.FromResult<WebSocket>(koSocket));
+        var excited = SpeechExpression.Tags.First(tag => tag.Id == "excited");
+        var koSynth = koTts.SynthesizeAsync("[excited]안녕하세요!", CloudSettings() with { Speech = koreanSpeech },
+            (_, _) => ValueTask.CompletedTask, CancellationToken.None, tag: excited);
+        using var koDoc = JsonDocument.Parse(await koSocket.SentText());
+        string koTaskId = koDoc.RootElement.GetProperty("header").GetProperty("task_id").GetString()!;
+        var koParams = koDoc.RootElement.GetProperty("payload").GetProperty("parameters");
+        Equal("ko", koParams.GetProperty("language_hints")[0].GetString());
+        True(koParams.GetProperty("instruction").GetString()!.Contains("请用韩语朗读原文"));
+        koSocket.Event("task-started", koTaskId);
+        _ = await koSocket.SentText();
+        _ = await koSocket.SentText();
+        koSocket.Binary([0x01, 0x00]);
+        koSocket.Event("task-finished", koTaskId);
+        await koSynth;
+    }
+
+    // Non-Beijing region still keeps 16-language cloned voice and filters Beijing-only built-in voice.
+    var koChoices = SpeechVoiceCatalog.Choices(SpeechVoiceLanguages.Korean, BailianRegion.Singapore, "", library);
+    Equal(2, koChoices.Length);
+    Equal(clonedId, koChoices[0].Id);
+    Equal("", koChoices[1].Id);
+
+    // Auto source language leaves hint empty and omits language_hints in BailianTtsClient payload.
+    var autoSpeech = new SpeechSettings { Enabled = true, TargetLanguage = null, Voice = clonedId, Expression = "excited", Voices = library }.Validate();
+    var autoMode = autoSpeech.SelectMode(SourceLanguage.Auto);
+    Equal("", autoMode.Language);
+    True(autoMode.Target is null);
+
+    using var socket = new FakeSocket();
+    var tts = new BailianTtsClient((_, _) => Task.FromResult<WebSocket>(socket));
+    var autoExcited = SpeechExpression.Tags.First(tag => tag.Id == "excited");
+    var synth = tts.SynthesizeAsync("[excited]안녕!", CloudSettings() with { SourceLanguage = SourceLanguage.Auto, Speech = autoSpeech },
+        (_, _) => ValueTask.CompletedTask, CancellationToken.None, tag: autoExcited);
+    using var runDoc = JsonDocument.Parse(await socket.SentText());
+    string taskId = runDoc.RootElement.GetProperty("header").GetProperty("task_id").GetString()!;
+    var parameters = runDoc.RootElement.GetProperty("payload").GetProperty("parameters");
+    Equal(clonedId, parameters.GetProperty("voice").GetString());
+    True(!parameters.TryGetProperty("language_hints", out _));
+    True(parameters.GetProperty("instruction").GetString()!.StartsWith("请朗读原文。"));
+    socket.Event("task-started", taskId);
+    _ = await socket.SentText();
+    _ = await socket.SentText();
+    socket.Binary([0x01, 0x00]);
+    socket.Event("task-finished", taskId);
+    await synth;
+
+    // TakeTranslation announces dynamic target language (e.g. KO) and skips when absent from TargetLanguages.
+    using var http = FakeHttp(async (request, token) =>
+    {
+        using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+        string target = body.RootElement.GetProperty("target_lang").GetString()!;
+        return TranslationResponse("ZH", target == "KO" ? "안녕하세요!" : "Hello!");
+    });
+    var announced = new List<SpeechSelection>();
+    var koSettings = CloudSettings() with { TargetLanguages = ["EN-US", "KO"], Speech = koreanSpeech };
+    await TakeTranslation.TranslateAsync(new(http), "你好！", koSettings, selection => announced.Add(selection), CancellationToken.None);
+    Equal("[excited]안녕하세요!", announced.Single().Text);
+
+    announced.Clear();
+    await TakeTranslation.TranslateAsync(new(http), "你好！", koSettings with { TargetLanguages = ["EN-US"] },
+        selection => announced.Add(selection), CancellationToken.None);
+    True(announced.Single().SkipReason!.Contains("未配置 KO"));
+
+    // Config round-trip persists TargetLanguage and unified Voice.
+    string tempDir = Path.Combine(Path.GetTempPath(), "vrc-speech-16-" + Guid.NewGuid().ToString("N"));
+    var store = new SettingsStore(Path.Combine(tempDir, "config.json"));
+    try
+    {
+        store.Save(CloudSettings() with { TargetLanguages = ["KO", "TH"], Speech = koreanSpeech });
+        var loaded = store.Load().Speech;
+        Equal("KO", loaded.TargetLanguage);
+        Equal(clonedId, loaded.Voice);
+        Equal(SpeechVoiceLanguages.All, loaded.Voices!.Single(v => v.Id == clonedId).Languages);
+    }
+    finally
+    {
+        if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+    }
+}
+
+static async Task AsrVadAndTranslationContext()
+{
+    // 1. Outgoing microphone ASR uses near_meeting_16k + heartbeat=true.
+    using (var micSocket = new FakeSocket())
+    {
+        var asr = new BailianClient((_, _) => Task.FromResult<WebSocket>(micSocket));
+        var audio = Channel.CreateUnbounded<byte[]>();
+        audio.Writer.TryComplete();
+        var run = asr.RecognizeAsync(CloudSettings(), audio.Reader.ReadAllAsync(), CancellationToken.None);
+        using var payload = JsonDocument.Parse(await micSocket.SentText());
+        string id = payload.RootElement.GetProperty("header").GetProperty("task_id").GetString()!;
+        var parameters = payload.RootElement.GetProperty("payload").GetProperty("parameters");
+        Equal("near_meeting_16k", parameters.GetProperty("vad_model").GetString());
+        True(parameters.GetProperty("heartbeat").GetBoolean());
+        micSocket.Event("task-started", id);
+        _ = await micSocket.SentText();
+        micSocket.Event("task-finished", id);
+        _ = await run;
+    }
+
+    // 2. Incoming room ASR uses far_field_meeting_16k + heartbeat=true.
+    using (var roomSocket = new FakeSocket())
+    {
+        var asr = new BailianClient((_, _) => Task.FromResult<WebSocket>(roomSocket));
+        var audio = Channel.CreateUnbounded<byte[]>();
+        audio.Writer.TryComplete();
+        var run = asr.StreamSentencesAsync(CloudSettings(), audio.Reader.ReadAllAsync(), _ => { }, CancellationToken.None);
+        using var payload = JsonDocument.Parse(await roomSocket.SentText());
+        string id = payload.RootElement.GetProperty("header").GetProperty("task_id").GetString()!;
+        var parameters = payload.RootElement.GetProperty("payload").GetProperty("parameters");
+        Equal("far_field_meeting_16k", parameters.GetProperty("vad_model").GetString());
+        True(parameters.GetProperty("heartbeat").GetBoolean());
+        roomSocket.Event("task-started", id);
+        _ = await roomSocket.SentText();
+        roomSocket.Event("task-finished", id);
+        await run;
+    }
+
+    // 3. Sliding context buffer respects max entries, character budget, and TTL expiry.
+    var now = new DateTimeOffset(2026, 12, 28, 12, 0, 0, TimeSpan.Zero);
+    var buffer = new TranslationContextBuffer(maxEntries: 3, maxAge: TimeSpan.FromMinutes(3), maxCharacters: 40, clock: () => now);
+    True(buffer.BuildDeepLContext() is null);
+    buffer.Record("第一句", [new("JA", "一")]);
+    buffer.Record("第二句", [new("JA", "二")]);
+    buffer.Record("第三句", [new("JA", "三")]);
+    buffer.Record("第四句", [new("JA", "四"), new("EN-US", "four")]);
+    Equal("第二句\n第三句\n第四句", buffer.BuildDeepLContext());
+    Equal(3, buffer.BuildQwenTmList("JA").Count);
+    Equal(1, buffer.BuildQwenTmList("EN-US").Count);
+    Equal("第四句", buffer.BuildQwenTmList("EN-US")[0].Source);
+    now = now.AddMinutes(4);
+    True(buffer.BuildDeepLContext() is null);
+    Equal(0, buffer.BuildQwenTmList("JA").Count);
+
+    // 4. DeepL carries "context" on turn 2+ (omitted on turn 1).
+    var deepLContexts = new List<string?>();
+    using (var deepLHttp = FakeHttp(async (request, token) =>
+    {
+        using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+        deepLContexts.Add(body.RootElement.TryGetProperty("context", out var ctx) ? ctx.GetString() : null);
+        return TranslationResponse("ZH", "translated");
+    }))
+    {
+        var translator = new TranslationClient(deepLHttp, context: new TranslationContextBuffer(clock: () => now));
+        var settings = CloudSettings() with { TranslationProvider = TranslationProvider.DeepL, TargetLanguages = ["JA"] };
+        _ = await translator.TranslateAsync("你去了吗？", settings, CancellationToken.None);
+        _ = await translator.TranslateAsync("那个很好看。", settings, CancellationToken.None);
+        Equal<string?>(null, deepLContexts[0]);
+        Equal("你去了吗？", deepLContexts[1]);
+    }
+
+    // 5. Qwen-MT carries "tm_list" per target language on turn 2+ and skips failed turns.
+    var qwenTmCounts = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+    int callNumber = 0;
+    using (var qwenHttp = FakeHttp(async (request, token) =>
+    {
+        using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+        var options = body.RootElement.GetProperty("translation_options");
+        string lang = options.GetProperty("target_lang").GetString()!;
+        int tmCount = options.TryGetProperty("tm_list", out var tm) ? tm.GetArrayLength() : 0;
+        if (!qwenTmCounts.TryGetValue(lang, out var list)) qwenTmCounts[lang] = list = [];
+        list.Add(tmCount);
+        int currentCall = Interlocked.Increment(ref callNumber);
+        if (currentCall == 2) return new HttpResponseMessage(HttpStatusCode.InternalServerError);
+        return MtResponse(lang == "ja" ? "こんにちは" : "Hello");
+    }))
+    {
+        var translator = new TranslationClient(qwenHttp, context: new TranslationContextBuffer(clock: () => now));
+        var settings = CloudSettings() with { TranslationProvider = TranslationProvider.QwenMtFlash, TargetLanguages = ["JA"] };
+        _ = await translator.TranslateAsync("你好", settings, CancellationToken.None);
+        _ = await translator.TranslateAsync("会失败的一句", settings, CancellationToken.None);
+        _ = await translator.TranslateAsync("再见", settings with { TargetLanguages = ["JA", "EN-US"] }, CancellationToken.None);
+        Equal(0, qwenTmCounts["ja"][0]);
+        Equal(1, qwenTmCounts["ja"][1]);
+        Equal(1, qwenTmCounts["ja"][2]); // failed turn was not recorded
+        Equal(0, qwenTmCounts["en"][0]); // EN-US has no prior pair yet
+    }
+}
+
+static Task ActivityLogBoundsAndCleanup()
+{
+    string dir = Path.Combine(Path.GetTempPath(), "vrc-log-test-" + Guid.NewGuid().ToString("N"));
+    string logPath = Path.Combine(dir, "activity.log");
+    string oldPath = logPath + ".old";
+    var now = DateTimeOffset.UtcNow;
+    try
+    {
+        // Rotation keeps file sizes bounded and preserves latest lines.
+        var log = new ActivityLog(logPath, maxFileBytes: 400, maxAge: TimeSpan.FromDays(7), maxHistoryChars: 240, clock: () => now);
+        for (int i = 0; i < 20; i++) log.Write($"line-{i:D2}-" + new string('x', 40));
+        True(File.Exists(logPath));
+        True(File.Exists(oldPath));
+        True(new FileInfo(logPath).Length <= 400);
+        True(new FileInfo(oldPath).Length <= 400);
+
+        string history = log.ReadHistory();
+        True(history.Length <= 240);
+        True(history.Contains("line-19-"));
+
+        // Oversized .old file is deleted on startup cleanup.
+        File.WriteAllText(oldPath, new string('a', 1000));
+        _ = new ActivityLog(logPath, maxFileBytes: 400, maxAge: TimeSpan.FromDays(7), clock: () => now);
+        True(!File.Exists(oldPath));
+
+        // Expired current and .old files are deleted on startup cleanup.
+        File.WriteAllText(oldPath, "stale-old");
+        File.SetLastWriteTimeUtc(oldPath, now.AddDays(-8).UtcDateTime);
+        File.SetLastWriteTimeUtc(logPath, now.AddDays(-8).UtcDateTime);
+        var fresh = new ActivityLog(logPath, maxFileBytes: 400, maxAge: TimeSpan.FromDays(7), clock: () => now);
+        True(!File.Exists(oldPath));
+        True(!File.Exists(logPath));
+        Equal("", fresh.ReadHistory());
+
+        // Clear removes both current and rotated files.
+        fresh.Write("first");
+        File.WriteAllText(oldPath, "old");
+        fresh.Clear();
+        True(!File.Exists(logPath));
+        True(!File.Exists(oldPath));
+    }
+    finally
+    {
+        if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+    }
+    return Task.CompletedTask;
+}
+
 static string ReadOsc(byte[] data, ref int offset)
 {
     int end = Array.IndexOf(data, (byte)0, offset);
@@ -1941,4 +2478,9 @@ sealed class FakeSocket(bool ignoreReceiveCancellation = false) : WebSocket
         if (split) fromServer.Writer.TryWrite((bytes[..middle], WebSocketMessageType.Text, false));
         fromServer.Writer.TryWrite((split ? bytes[middle..] : bytes, WebSocketMessageType.Text, true));
     }
+}
+
+sealed class SyncProgress<T>(Action<T> handler) : IProgress<T>
+{
+    public void Report(T value) => handler(value);
 }

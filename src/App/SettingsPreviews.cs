@@ -16,8 +16,13 @@ internal sealed class LanguageOrder : ListBox
     [
         new("EN-US", "英语（美国）"), new("EN-GB", "英语（英国）"), new("JA", "日语"), new("KO", "韩语"),
         new("ZH-HANS", "简体中文"), new("ZH-HANT", "繁体中文"), new("DE", "德语"), new("FR", "法语"),
-        new("ES", "西班牙语"), new("PT-BR", "葡萄牙语（巴西）"), new("IT", "意大利语"), new("RU", "俄语")
+        new("ES", "西班牙语"), new("PT-BR", "葡萄牙语（巴西）"), new("PT-PT", "葡萄牙语（葡萄牙）"),
+        new("IT", "意大利语"), new("RU", "俄语"), new("TH", "泰语"), new("ID", "印度尼西亚语"),
+        new("VI", "越南语"), new("MS", "马来语"), new("TL", "菲律宾语"), new("AR", "阿拉伯语")
     ];
+
+    public static string DisplayName(string code) =>
+        Languages.FirstOrDefault(item => string.Equals(item.Code, code, StringComparison.OrdinalIgnoreCase))?.Name ?? code;
     private Point mouseOrigin;
     private int draggedIndex = -1;
     private int dropIndex = -1;

@@ -6,10 +6,7 @@ internal sealed class SpeechVoiceEditor : Form
 {
     private readonly TextBox id = new() { AccessibleName = "音色 ID" };
     private readonly TextBox alias = new() { AccessibleName = "音色别名" };
-
-    private readonly CheckBox chinese = new() { Text = "中文" };
-    private readonly CheckBox english = new() { Text = "英文" };
-    private readonly CheckBox japanese = new() { Text = "日文" };
+    private readonly (SpeechVoiceLanguages Flag, CheckBox Box)[] languageBoxes;
 
     public SpeechVoiceEditor(Font font, SpeechVoiceChoice? existing, Func<string, bool> isDuplicate)
     {
@@ -22,25 +19,49 @@ internal sealed class SpeechVoiceEditor : Form
         MaximizeBox = MinimizeBox = false;
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(570, 202);
-        Padding = new Padding(16, 8, 16, 10);
+        ClientSize = new Size(590, 326);
+        Padding = new Padding(16, 10, 16, 12);
         DoubleBuffered = true;
 
         id.Text = existing?.Id ?? "";
         alias.Text = existing?.Alias ?? "";
-        var languages = existing?.Languages ?? SpeechVoiceLanguages.None;
-        chinese.Checked = languages.HasFlag(SpeechVoiceLanguages.Chinese);
-        english.Checked = languages.HasFlag(SpeechVoiceLanguages.English);
-        japanese.Checked = languages.HasFlag(SpeechVoiceLanguages.Japanese);
-        var layout = new SettingsPage(538) { Dock = DockStyle.Fill };
+        var languages = existing?.Languages ?? SpeechVoiceLanguages.All;
+
+        var layout = new SettingsPage(558) { Dock = DockStyle.Fill };
         layout.Place(Label("音色 ID"), 0, 4, 96, 30);
-        layout.Place(new TextFrame(id), 96, 4, 442, 30);
+        layout.Place(new TextFrame(id), 96, 4, 462, 30);
         layout.Place(Label("别名"), 0, 42, 96, 30);
-        layout.Place(new TextFrame(alias), 96, 42, 442, 30);
-        layout.Place(Label("支持的语言"), 0, 80, 96, 30);
-        layout.Place(chinese, 96, 80, 92, 30);
-        layout.Place(english, 197, 80, 92, 30);
-        layout.Place(japanese, 298, 80, 92, 30);
+        layout.Place(new TextFrame(alias), 96, 42, 462, 30);
+
+        layout.Place(Label("支持的语言"), 0, 82, 96, 28);
+        var selectAll = new SettingsButton("全选（16 种 / 复刻音色）", SettingsButtonStyle.Outline);
+        var clearAll = new SettingsButton("清空");
+        layout.Place(selectAll, 96, 82, 188, 26);
+        layout.Place(clearAll, 294, 82, 66, 26);
+
+        languageBoxes = SpeechLanguages.All.Select(info => (info.Flag, new CheckBox
+        {
+            Text = info.Name,
+            Checked = languages.HasFlag(info.Flag)
+        })).ToArray();
+        for (int i = 0; i < languageBoxes.Length; i++)
+        {
+            int col = i % 4;
+            int row = i / 4;
+            layout.Place(languageBoxes[i].Box, 96 + col * 116, 118 + row * 30, 112, 26);
+        }
+
+        selectAll.Click += (_, _) =>
+        {
+            foreach (var (_, box) in languageBoxes) box.Checked = true;
+        };
+        clearAll.Click += (_, _) =>
+        {
+            foreach (var (_, box) in languageBoxes) box.Checked = false;
+        };
+
+        var hint = Label("音色复刻音色默认勾选全部 16 种语言；可按实际测试效果调整。", LabelTone.Muted);
+        layout.Place(hint, 0, 240, 558, 22);
 
         var cancel = new SettingsButton("取消") { DialogResult = DialogResult.Cancel };
         var confirm = new SettingsButton("确定", SettingsButtonStyle.Primary);
@@ -66,20 +87,19 @@ internal sealed class SpeechVoiceEditor : Form
             }
 
             var selectedLanguages = SpeechVoiceLanguages.None;
-            if (chinese.Checked) selectedLanguages |= SpeechVoiceLanguages.Chinese;
-            if (english.Checked) selectedLanguages |= SpeechVoiceLanguages.English;
-            if (japanese.Checked) selectedLanguages |= SpeechVoiceLanguages.Japanese;
+            foreach (var (flag, box) in languageBoxes)
+                if (box.Checked) selectedLanguages |= flag;
             if (selectedLanguages == SpeechVoiceLanguages.None)
             {
                 MessageBox.Show(this, "请勾选至少一种支持的语言。", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                chinese.Focus();
+                languageBoxes[0].Box.Focus();
                 return;
             }
             Choice = new(VoiceId, Alias, selectedLanguages);
             DialogResult = DialogResult.OK;
         };
-        layout.Place(cancel, 348, 133, 88, 31);
-        layout.Place(confirm, 450, 133, 88, 31);
+        layout.Place(cancel, 368, 268, 88, 31);
+        layout.Place(confirm, 470, 268, 88, 31);
         Controls.Add(layout);
         CancelButton = cancel;
         AcceptButton = confirm;

@@ -12,7 +12,7 @@ public sealed record TranslationBatch(IReadOnlyList<Translation> Results, IReadO
     public int RequestedTermCount { get; init; }
 }
 
-public sealed class TranslationClient(HttpClient http, TimeSpan? timeout = null)
+public sealed class TranslationClient(HttpClient http, TimeSpan? timeout = null, TranslationContextBuffer? context = null)
 {
     private static readonly Uri DeepLEndpoint = new("https://api-free.deepl.com/v2/translate");
     private readonly TimeSpan wait = timeout ?? TimeSpan.FromSeconds(5);
@@ -43,6 +43,7 @@ public sealed class TranslationClient(HttpClient http, TimeSpan? timeout = null)
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         deadline.CancelAfter(wait);
         var deadlineToken = deadline.Token;
+        string? deepLContext = useDeepL ? context?.BuildDeepLContext() : null;
         int requestedTermCount = 0;
         var tasks = targets.Select(TranslateTargetAsync).ToArray();
         try { await Task.WhenAll(tasks).WaitAsync(deadlineToken).ConfigureAwait(false); }
@@ -59,6 +60,7 @@ public sealed class TranslationClient(HttpClient http, TimeSpan? timeout = null)
             if (result.Error is { } error) errors.Add(error);
             if (result.Notice is { } notice) notices.Add(notice);
         }
+        if (results.Count > 0) context?.Record(original, results);
         return new(results, errors) { Notices = notices, RequestedTermCount = Volatile.Read(ref requestedTermCount) };
 
         async Task<Outcome> TranslateTargetAsync(string target)
@@ -69,6 +71,7 @@ public sealed class TranslationClient(HttpClient http, TimeSpan? timeout = null)
             {
                 var body = new Dictionary<string, object> { ["text"] = new[] { original }, ["target_lang"] = target };
                 if (source is not null) body["source_lang"] = source;
+                if (!string.IsNullOrEmpty(deepLContext)) body["context"] = deepLContext;
                 result = await RequestAsync(endpoint, "DeepL-Auth-Key", settings.DeepLApiKey, body, target, ParseDeepL, deadlineToken)
                     .ConfigureAwait(false);
             }
@@ -78,6 +81,9 @@ public sealed class TranslationClient(HttpClient http, TimeSpan? timeout = null)
                 string code = QwenMtLanguages.Code(target);
                 if (!QwenMtLanguages.Supports(provider, code)) return new(null, $"{target} 不受 {model} 支持。");
                 var options = new Dictionary<string, object> { ["source_lang"] = qwenSource ?? "auto", ["target_lang"] = code };
+                var tmList = context?.BuildQwenTmList(target);
+                if (tmList is { Count: > 0 })
+                    options["tm_list"] = tmList.Select(pair => new { source = pair.Source, target = pair.Target }).ToArray();
                 var terms = settings.Terminology.MatchTerms(original, target);
                 if (terms.Count > 0)
                 {

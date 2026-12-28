@@ -1,3 +1,5 @@
+using VrcTranslator;
+
 namespace VrcTranslator.Desktop;
 
 internal sealed class LogWindow : Form
@@ -13,6 +15,11 @@ internal sealed class LogWindow : Form
     {
         Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true
     };
+    private readonly SettingsButton clear = new("清空日志")
+    {
+        Dock = DockStyle.Right, Width = 88
+    };
+    private readonly Panel buttonGap = new() { Dock = DockStyle.Right, Width = 8 };
     private readonly SettingsButton refresh = new("刷新", SettingsButtonStyle.Outline)
     {
         Dock = DockStyle.Right, Width = 88
@@ -36,10 +43,18 @@ internal sealed class LogWindow : Form
             Dock = DockStyle.Bottom, Height = 44, Padding = new Padding(0, 12, 0, 0)
         };
         actions.Controls.Add(status);
+        actions.Controls.Add(clear);
+        actions.Controls.Add(buttonGap);
         actions.Controls.Add(refresh);
         Controls.Add(body);
         Controls.Add(actions);
         refresh.Click += async (_, _) => await ReloadAsync();
+        clear.Click += (_, _) =>
+        {
+            log.Clear();
+            entries.Clear();
+            status.Text = "日志已清空";
+        };
         Shown += async (_, _) => await ReloadAsync();
         ApplyTheme();
     }
@@ -51,6 +66,7 @@ internal sealed class LogWindow : Form
         status.ForeColor = UiTheme.Muted;
         body.BackColor = entries.BackColor = UiTheme.Input;
         entries.ForeColor = UiTheme.Ink;
+        buttonGap.BackColor = UiTheme.Canvas;
         if (IsHandleCreated) UiTheme.ApplyCaption(Handle);
         Invalidate(invalidateChildren: true);
     }
@@ -76,7 +92,7 @@ internal sealed class LogWindow : Form
                 entries.SelectionStart = entries.TextLength;
                 entries.ScrollToCaret();
             }
-            status.Text = text.Length == 0 ? "暂无日志" : "";
+            status.Text = text.Length == 0 ? "暂无日志" : "自动限制 ≤ 1 MB · 保留 7 天";
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {

@@ -34,6 +34,7 @@ DeleteConfiguration=删除所有配置文件
 UninstallContinue=继续卸载
 UninstallCancel=取消
 ConfigDeleteFailed=无法删除配置文件：%1
+LaunchAfterInstall=立即启动 VRChat 语音翻译
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopShortcut}"
@@ -44,6 +45,9 @@ Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 [Icons]
 Name: "{userprograms}\VRC Voice Translator"; Filename: "{app}\VRCVoiceTranslator.exe"; WorkingDir: "{app}"
 Name: "{userdesktop}\VRC Voice Translator"; Filename: "{app}\VRCVoiceTranslator.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\VRCVoiceTranslator.exe"; Description: "{cm:LaunchAfterInstall}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 var

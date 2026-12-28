@@ -3,8 +3,25 @@ namespace VrcTranslator;
 [Flags]
 public enum SpeechVoiceLanguages
 {
-    None = 0, Chinese = 1, English = 2, Japanese = 4,
-    All = Chinese | English | Japanese
+    None = 0,
+    Chinese = 1 << 0,
+    English = 1 << 1,
+    Japanese = 1 << 2,
+    Korean = 1 << 3,
+    Russian = 1 << 4,
+    French = 1 << 5,
+    German = 1 << 6,
+    Portuguese = 1 << 7,
+    Thai = 1 << 8,
+    Indonesian = 1 << 9,
+    Vietnamese = 1 << 10,
+    Spanish = 1 << 11,
+    Italian = 1 << 12,
+    Malay = 1 << 13,
+    Filipino = 1 << 14,
+    Arabic = 1 << 15,
+    All = Chinese | English | Japanese | Korean | Russian | French | German | Portuguese |
+          Thai | Indonesian | Vietnamese | Spanish | Italian | Malay | Filipino | Arabic
 }
 
 public sealed record SpeechVoiceChoice(string Id, string Alias, SpeechVoiceLanguages Languages)
@@ -66,6 +83,12 @@ public static class SpeechVoiceCatalog
                 library.Add(id, new SpeechVoiceChoice(id, id == SpeechSettings.DefaultCustomVoice ? "原有自定义音色" : "",
                     SpeechVoiceLanguages.All));
         }
+        if (!string.IsNullOrWhiteSpace(settings.Voice))
+        {
+            string id = settings.Voice.Trim();
+            if (!id.Any(char.IsControl) && !library.ContainsKey(id))
+                library.Add(id, new SpeechVoiceChoice(id, "", SpeechVoiceLanguages.All));
+        }
         return library.Values.ToArray();
     }
 
@@ -73,6 +96,12 @@ public static class SpeechVoiceCatalog
     {
         id = id.Trim();
         return library.Any(voice => voice.Id == id && (voice.Languages & language) != 0) ? id : "";
+    }
+
+    internal static string RetainUnifiedSelection(IEnumerable<SpeechVoiceChoice> library, string? id)
+    {
+        string trimmed = id?.Trim() ?? "";
+        return trimmed.Length > 0 && library.Any(voice => voice.Id == trimmed) ? trimmed : "";
     }
 
     public static SpeechVoiceChoice[] Choices(SpeechMode mode, BailianRegion region, string selectedId,
@@ -84,11 +113,17 @@ public static class SpeechVoiceCatalog
             SpeechMode.JapaneseTranslation => SpeechVoiceLanguages.Japanese,
             _ => SpeechVoiceLanguages.Chinese
         };
-        return
-        [
-            .. library.Where(voice => (voice.Languages & language) != 0 &&
-                (region == BailianRegion.Beijing || voice.Id == selectedId || !BeijingOnly.Contains(voice.Id))),
-            new("", "", SpeechVoiceLanguages.None)
-        ];
+        return Choices(language, region, selectedId, library);
+    }
+
+    public static SpeechVoiceChoice[] Choices(SpeechVoiceLanguages language, BailianRegion region, string selectedId,
+        IReadOnlyList<SpeechVoiceChoice> library)
+    {
+        var regionFiltered = library.Where(voice =>
+            region == BailianRegion.Beijing || voice.Id == selectedId || !BeijingOnly.Contains(voice.Id));
+        var matched = language == SpeechVoiceLanguages.None
+            ? regionFiltered.OrderByDescending(voice => voice.Languages == SpeechVoiceLanguages.All)
+            : regionFiltered.Where(voice => (voice.Languages & language) != 0);
+        return [.. matched, new("", "", SpeechVoiceLanguages.None)];
     }
 }

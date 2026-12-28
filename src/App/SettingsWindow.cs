@@ -11,6 +11,16 @@ internal sealed class SettingsWindow : Form
     private readonly SettingsStore store;
     private readonly DesktopRuntime runtime;
     private readonly ActivityLog log;
+    private readonly Action<string>? onLaunchInstaller;
+    private readonly string updatesDirectory;
+    private readonly GitHubReleaseUpdater updater = new();
+    private readonly AppVersion currentVersion = AppVersion.CurrentFromAssembly();
+    private readonly SettingsButton updateButton = MakeButton("检查更新", SettingsButtonStyle.Plain, SettingsGlyph.Refresh);
+    private readonly Label versionLabel = Caption("", LabelTone.Muted);
+    private UpdateDialog? updateDialog;
+    private UpdateCheckResult? availableUpdate;
+    private bool checkingUpdate;
+    private bool backgroundUpdateStarted;
     private readonly System.Windows.Forms.Timer refresh = new() { Interval = 125 };
     private readonly ToolTip help = new();
     private readonly StatusPill steamStatus = new();
@@ -63,6 +73,8 @@ internal sealed class SettingsWindow : Form
     private readonly ComboBox playback = DropDown("来话播放设备");
     private readonly SettingsButton refreshPlayback = MakeButton("", SettingsButtonStyle.Neutral, SettingsGlyph.Refresh);
     private readonly SettingsSwitch chatEnabled = new("发送 Chatbox 消息");
+    private readonly ComboBox chatMode = DropDown("Chatbox 发送内容", "原文 + 译文", "仅译文", "仅原文");
+    private readonly SettingsSwitch chatSplitLong = new("超长自动分片");
     private readonly NumericUpDown oscPort = Number("OSC 端口", 1, 65535);
     private readonly Label oscState = Caption("", LabelTone.Muted);
     private readonly TextBox manualChatbox = new()
@@ -83,11 +95,28 @@ internal sealed class SettingsWindow : Form
     private readonly NumericUpDown distance = Number("距离", 0.5m, 5, 2, 0.1m, " 米");
     private readonly SettingsButton previewButton = MakeButton("在 VR 中预览", SettingsButtonStyle.Outline);
     private readonly HeadsetPreview headsetPreview = new();
+    private readonly SettingsSwitch desktopEnabled = new("启用桌面悬浮字幕");
+    private readonly SettingsSwitch desktopClickThrough = new("鼠标穿透（锁定位置）");
+    private readonly SettingsSwitch desktopOriginal = new("显示原文");
+    private readonly NumericUpDown desktopFont = Number("桌面字幕字号", 12, 42, unit: " pt");
+    private readonly NumericUpDown desktopOpacity = Number("桌面字幕不透明度", 20, 100, increment: 5, unit: "%");
+    private readonly NumericUpDown desktopWidth = Number("桌面字幕宽度", 280, 1600, increment: 20, unit: " px");
+    private bool loadingValues;
+    private sealed record SpeechModeItem(string? TargetCode, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
     private readonly SettingsSwitch speechEnabled = new("启用自动播报");
-    private readonly ComboBox speechMode = DropDown("播报模式", "中文原文", "英文译文", "日文译文");
-    private readonly ComboBox voiceChinese = DropDown("中文音色");
-    private readonly ComboBox voiceEnglish = DropDown("英文音色");
-    private readonly ComboBox voiceJapanese = DropDown("日文音色");
+    private readonly ComboBox speechMode = DropDown("播报模式");
+    private readonly ComboBox speechVoice = DropDown("播报音色");
+    private readonly Label voiceHint = Caption("", LabelTone.Muted);
+    private string legacyChineseVoice = SpeechSettings.DefaultCustomVoice;
+    private string legacyEnglishVoice = SpeechSettings.DefaultCustomVoice;
+    private string legacyJapaneseVoice = SpeechSettings.DefaultJapaneseVoice;
+    private string? selectedSpeechTarget;
+    private string selectedSpeechVoiceId = "";
+    private bool refreshingSpeechUi;
     private IReadOnlyList<SpeechVoiceChoice> voiceLibrary = [];
     private SpeechVoiceManager? voiceManager;
     private readonly NumericUpDown speechVolume = Number("播报音量", 0, 100, unit: "%");
@@ -115,11 +144,14 @@ internal sealed class SettingsWindow : Form
     private string lastVrInfo = "";
     private DateTime savedUntil;
 
-    public SettingsWindow(SettingsStore store, DesktopRuntime runtime, ActivityLog log, Icon icon)
+    public SettingsWindow(SettingsStore store, DesktopRuntime runtime, ActivityLog log, Icon icon,
+        Action<string>? onLaunchInstaller = null)
     {
         this.store = store;
         this.runtime = runtime;
         this.log = log;
+        this.onLaunchInstaller = onLaunchInstaller;
+        updatesDirectory = Path.Combine(Path.GetDirectoryName(store.Path)!, "updates");
         Text = "VRChat 语音翻译";
         Icon = icon;
         Font = bodyFont;
@@ -145,7 +177,20 @@ internal sealed class SettingsWindow : Form
         LoadValues(runtime.Current);
         speechExpression.SelectedIndexChanged += (_, _) => ApplySpeechStyle();
         speechRate.ValueChanged += (_, _) => ApplySpeechStyle();
-        bailianRegion.SelectedIndexChanged += (_, _) => ReloadVoiceChoices();
+        source.SelectedIndexChanged += (_, _) => { if (!loadingValues) RefreshSpeechModes(preserveSelection: true); };
+        targets.LanguagesChanged += (_, _) => { if (!loadingValues) RefreshSpeechModes(preserveSelection: true); };
+        speechMode.SelectedIndexChanged += (_, _) =>
+        {
+            if (loadingValues || refreshingSpeechUi) return;
+            selectedSpeechTarget = SelectedSpeechTarget;
+            ReloadSpeechVoiceChoices(preserveCurrent: true);
+        };
+        speechVoice.SelectedIndexChanged += (_, _) =>
+        {
+            if (!loadingValues && !refreshingSpeechUi) selectedSpeechVoiceId = SelectedVoiceId(speechVoice);
+            help.SetToolTip(speechVoice, SelectedVoiceId(speechVoice));
+        };
+        bailianRegion.SelectedIndexChanged += (_, _) => ReloadSpeechVoiceChoices(preserveCurrent: true);
         appearance.SelectedModeChanged += (_, _) => UpdateAppearance();
         SelectPage(0);
         refresh.Tick += (_, _) => ReadStatus();
@@ -167,7 +212,7 @@ internal sealed class SettingsWindow : Form
         steamStatus.Font = hintFont;
         steamStatus.SetStatus(false, "SteamVR 未连接 · 待机");
         sidebar.Place(steamStatus, 16, 62, 184, 27);
-        string[] labels = ["麦克风与触发", "识别与翻译", "Chatbox", "VR 字幕", "语音播报"];
+        string[] labels = ["麦克风与触发", "识别与翻译", "Chatbox", "字幕显示", "语音播报"];
         SettingsGlyph[] icons = [SettingsGlyph.Microphone, SettingsGlyph.Translate, SettingsGlyph.Chat, SettingsGlyph.Headset, SettingsGlyph.Audio];
         for (int i = 0; i < tabs.Length; i++)
         {
@@ -179,7 +224,13 @@ internal sealed class SettingsWindow : Form
 
         sidebarFooter.Place(sidebarDivider, 12, 0, 192, 1);
         sidebarFooter.Place(MakeButton("打开配置目录", SettingsButtonStyle.Plain, SettingsGlyph.Folder, OpenConfigFolder),
-            11, 12, 134, 36);
+            11, 10, 194, 34);
+        updateButton.Click += (_, _) => CheckForUpdatesInteractive();
+        sidebarFooter.Place(updateButton, 11, 48, 120, 34);
+        versionLabel.Font = hintFont;
+        versionLabel.Text = $"v{currentVersion}";
+        versionLabel.TextAlign = ContentAlignment.MiddleRight;
+        sidebarFooter.Place(versionLabel, 132, 48, 72, 34);
         sidebar.Controls.Add(sidebarFooter);
     }
 
@@ -317,25 +368,27 @@ internal sealed class SettingsWindow : Form
         hotwordEditor?.ApplyTheme();
         voiceManager?.ApplyTheme();
         keywordEditor?.ApplyTheme();
+        updateDialog?.ApplyTheme();
+        RefreshUpdateButton();
     }
 
     private void ApplyShellMetrics()
     {
         sidebar.Width = ScalePixels(216);
-        sidebarFooter.Height = ScalePixels(54);
+        sidebarFooter.Height = ScalePixels(90);
         content.Padding = new Padding(ScalePixels(18), 0, ScalePixels(18), 0);
         heading.Height = ScalePixels(62);
         headingActions.Width = ScalePixels(236);
         footer.Height = ScalePixels(58);
         var area = Screen.FromRectangle(Bounds).WorkingArea.Size;
-        var minimum = SizeFromClientSize(new Size(ScalePixels(878), ScalePixels(404)));
+        var minimum = SizeFromClientSize(new Size(ScalePixels(878), ScalePixels(420)));
         MinimumSize = new Size(Math.Min(area.Width, minimum.Width), Math.Min(area.Height, minimum.Height));
         viewport.AutoScrollMinSize = new Size(ScalePixels(626), 0);
         pages[0].Height = ScalePixels(advancedExpanded ? 449 : 392);
         pages[1].Height = ScalePixels(IncomingCardTop + IncomingCardHeight);
-        pages[2].Height = ScalePixels(360);
-        pages[3].Height = ScalePixels(402);
-        pages[4].Height = ScalePixels(517);
+        pages[2].Height = ScalePixels(395);
+        pages[3].Height = ScalePixels(553);
+        pages[4].Height = ScalePixels(465);
     }
 
     private static CardPanel AddCard(SettingsPage page, int x, int y, int width, int height) =>
@@ -499,17 +552,27 @@ internal sealed class SettingsWindow : Form
     private SettingsPage ChatboxPage()
     {
         var page = new SettingsPage();
-        var output = AddCard(page, 0, 0, 730, 93);
-        var manual = AddCard(page, 0, 106, 730, 112);
-        var recent = AddCard(page, 0, 231, 730, 129);
+        var output = AddCard(page, 0, 0, 730, 128);
+        var manual = AddCard(page, 0, 141, 730, 112);
+        var recent = AddCard(page, 0, 266, 730, 129);
 
-        output.Place(Caption("发送 Chatbox 消息"), 16, 12, 168, 30);
-        output.Place(chatEnabled, 189, 12, 52, 30);
-        output.Place(Caption("OSC 端口"), 16, 49, 168, 31);
-        output.Place(new NumberFrame(oscPort), 189, 49, 115, 31);
-        output.Place(MakeButton("发送测试消息", SettingsButtonStyle.Outline, action: () => runtime.TestChatbox((int)oscPort.Value)), 575, 49, 139, 31);
+        output.Place(Caption("发送 Chatbox 消息"), 16, 12, 148, 30);
+        output.Place(chatEnabled, 168, 12, 52, 30);
+        output.Place(Caption("OSC 端口"), 248, 12, 68, 30);
+        output.Place(new NumberFrame(oscPort), 322, 12, 96, 30);
+        output.Place(MakeButton("发送测试消息", SettingsButtonStyle.Outline,
+            action: () => runtime.TestChatbox((int)oscPort.Value, (ChatboxContentMode)chatMode.SelectedIndex, chatSplitLong.Checked)),
+            575, 12, 139, 30);
+
+        output.Place(Caption("发送内容"), 16, 50, 148, 30);
+        output.Place(new ComboFrame(chatMode), 168, 50, 150, 30);
+        output.Place(Caption("超长自动分片"), 350, 50, 116, 30);
+        output.Place(chatSplitLong, 472, 50, 52, 30);
+
+        output.Place(Hint("超过 144 字自动分条，按 1.5 秒间隔节流防丢包"), 16, 88, 380, 28);
         oscState.Font = hintFont;
-        output.Place(oscState, 323, 49, 239, 31);
+        oscState.TextAlign = ContentAlignment.MiddleRight;
+        output.Place(oscState, 410, 88, 304, 28);
 
         manual.Place(Caption("手动输入"), 16, 14, 83, 28);
         manual.Place(new TextFrame(manualChatbox), 101, 14, 461, 84);
@@ -544,7 +607,8 @@ internal sealed class SettingsWindow : Form
         UpdateManualSendButton();
         try
         {
-            if (await runtime.SendManualChatboxAsync(draft, (int)oscPort.Value) && !IsDisposed && manualChatbox.Text == draft)
+            if (await runtime.SendManualChatboxAsync(draft, (int)oscPort.Value,
+                (ChatboxContentMode)chatMode.SelectedIndex, chatSplitLong.Checked) && !IsDisposed && manualChatbox.Text == draft)
                 manualChatbox.Clear();
         }
         catch (OperationCanceledException) { /* Application is exiting. */ }
@@ -566,6 +630,7 @@ internal sealed class SettingsWindow : Form
         var page = new SettingsPage();
         var options = AddCard(page, 0, 0, 284, 402);
         var preview = AddCard(page, 300, 0, 430, 350);
+        var desktop = AddCard(page, 0, 415, 730, 138);
         options.Place(Caption("显示头显字幕"), 16, 13, 191, 28);
         options.Place(subtitleEnabled, 215, 13, 53, 28);
         options.Place(Caption("显示原文"), 16, 49, 191, 28);
@@ -586,6 +651,30 @@ internal sealed class SettingsWindow : Form
         };
         subtitleEnabled.CheckedChanged += (_, _) => UpdatePreview();
         original.CheckedChanged += (_, _) => UpdatePreview();
+
+        desktop.Place(Caption("启用桌面悬浮字幕"), 16, 13, 140, 28);
+        desktop.Place(desktopEnabled, 160, 13, 52, 28);
+        desktop.Place(Caption("鼠标穿透（锁定）"), 246, 13, 138, 28);
+        desktop.Place(desktopClickThrough, 388, 13, 52, 28);
+        desktop.Place(MakeButton("重置位置", SettingsButtonStyle.Outline, action: ResetDesktopSubtitlePosition), 614, 12, 100, 30);
+
+        desktop.Place(Caption("显示原文"), 16, 52, 68, 30);
+        desktop.Place(desktopOriginal, 88, 52, 52, 30);
+        desktop.Place(Caption("字号"), 168, 52, 42, 30);
+        desktop.Place(new NumberFrame(desktopFont), 212, 52, 92, 30);
+        desktop.Place(Caption("不透明度"), 326, 52, 68, 30);
+        desktop.Place(new NumberFrame(desktopOpacity), 396, 52, 98, 30);
+        desktop.Place(Caption("宽度"), 516, 52, 42, 30);
+        desktop.Place(new NumberFrame(desktopWidth), 560, 52, 114, 30);
+
+        desktop.Place(Hint("未开启鼠标穿透时可拖动悬浮窗调整位置，右键可快速锁定；独立于 SteamVR 连接，桌面模式同样生效。"), 16, 96, 698, 26);
+
+        desktopEnabled.CheckedChanged += (_, _) => ApplyDesktopSubtitleLive();
+        desktopClickThrough.CheckedChanged += (_, _) => ApplyDesktopSubtitleLive();
+        desktopOriginal.CheckedChanged += (_, _) => ApplyDesktopSubtitleLive();
+        desktopFont.ValueChanged += (_, _) => ApplyDesktopSubtitleLive();
+        desktopOpacity.ValueChanged += (_, _) => ApplyDesktopSubtitleLive();
+        desktopWidth.ValueChanged += (_, _) => ApplyDesktopSubtitleLive();
         return page;
     }
 
@@ -594,16 +683,17 @@ internal sealed class SettingsWindow : Form
         var page = new SettingsPage();
         var speech = AddCard(page, 0, 0, 730, 97);
         var expression = AddCard(page, 0, 110, 730, 85);
-        var voices = AddCard(page, 0, 208, 730, 160);
-        var playbackCard = AddCard(page, 0, 381, 730, 136);
+        var voices = AddCard(page, 0, 208, 730, 108);
+        var playbackCard = AddCard(page, 0, 329, 730, 136);
 
         speech.Place(Caption("启用自动播报"), 16, 9, 142, 30);
         speech.Place(speechEnabled, 161, 9, 52, 30);
         speech.Place(Hint("保存设置后应用"), 224, 9, 174, 30);
         speech.Place(Caption("监听播报"), 497, 9, 153, 30);
         speech.Place(speechMonitor, 662, 9, 52, 30);
-        speech.Place(Caption("播报模式"), 16, 51, 102, 32);
-        speech.Place(new ComboFrame(speechMode), 121, 51, 220, 32);
+        speech.Place(Caption("播报模式"), 16, 51, 86, 32);
+        speechMode.DropDownWidth = ScalePixels(300);
+        speech.Place(new ComboFrame(speechMode), 105, 51, 240, 32);
         speech.Place(Caption("播报音量"), 363, 51, 78, 32);
         var volumeSlider = speech.Place(new SettingsSlider(speechVolume, false), 446, 51, 173, 32);
         speech.Place(new NumberFrame(speechVolume, pill: true), 629, 51, 85, 32);
@@ -617,12 +707,13 @@ internal sealed class SettingsWindow : Form
         expression.Place(Caption("播报语速"), 16, 46, 102, 32);
         expression.Place(new NumberFrame(speechRate), 121, 46, 102, 32);
         expression.Place(MakeButton("恢复 1.00×", action: () => speechRate.Value = 1m), 235, 46, 111, 32);
-        expression.Place(Hint("中文、英文和日文共用语速"), 362, 46, 300, 32);
+        expression.Place(Hint("所有语言共用语速"), 362, 46, 300, 32);
 
-        voices.Place(MakeButton("音色管理", SettingsButtonStyle.Outline, action: ManageVoices), 566, 8, 148, 30);
-        VoiceRow(voices, voiceChinese, 48);
-        VoiceRow(voices, voiceEnglish, 83);
-        VoiceRow(voices, voiceJapanese, 118);
+        voices.Place(Caption("播报音色"), 16, 10, 145, 30);
+        voices.Place(MakeButton("音色管理", SettingsButtonStyle.Outline, action: ManageVoices), 566, 10, 148, 30);
+        voices.Place(new ComboFrame(speechVoice), 16, 46, 698, 30);
+        voiceHint.Font = hintFont;
+        voices.Place(voiceHint, 16, 80, 698, 22);
 
         playbackCard.Place(Caption("输出设备"), 16, 11, 145, 31);
         playbackCard.Place(new ComboFrame(speechOutput), 167, 11, 503, 31);
@@ -638,19 +729,93 @@ internal sealed class SettingsWindow : Form
         playbackCard.Place(speechStop, 122, 93, 104, 31);
         playbackCard.Place(speechState, 245, 93, 469, 31);
         speechState.Font = hintFont;
-        speechPreview.Click += (_, _) => runtime.PreviewSpeech(ReadSpeech());
+        speechPreview.Click += (_, _) => runtime.PreviewSpeech(ReadSpeech(), (SourceLanguage)source.SelectedIndex);
         speechStop.Click += (_, _) => runtime.StopSpeech();
         return page;
     }
 
-    private void VoiceRow(SettingsPage page, ComboBox picker, int y)
+    private string? SelectedSpeechTarget => (speechMode.SelectedItem as SpeechModeItem)?.TargetCode;
+    private static string SelectedVoiceId(ComboBox picker) => (picker.SelectedItem as SpeechVoiceChoice)?.Id ?? "";
+
+    private static string SourceLanguageLabel(SourceLanguage language) => language switch
     {
-        page.Place(Caption(picker.AccessibleName!), 16, y, 145, 30);
-        page.Place(new ComboFrame(picker), 167, y, 547, 30);
-        picker.SelectedIndexChanged += (_, _) => help.SetToolTip(picker, SelectedVoiceId(picker));
+        SourceLanguage.Chinese => "中文",
+        SourceLanguage.English => "英语",
+        SourceLanguage.Japanese => "日语",
+        SourceLanguage.Korean => "韩语",
+        _ => "自动"
+    };
+
+    private void RefreshSpeechModes(bool preserveSelection, string? explicitTarget = null)
+    {
+        string? desired = preserveSelection ? (selectedSpeechTarget ?? SelectedSpeechTarget) : explicitTarget;
+        var currentSource = (SourceLanguage)Math.Clamp(source.SelectedIndex, 0, 4);
+        var targetCodes = targets.Codes.ToList();
+
+        refreshingSpeechUi = true;
+        speechMode.BeginUpdate();
+        try
+        {
+            speechMode.Items.Clear();
+            speechMode.Items.Add(new SpeechModeItem(null, $"原文（{SourceLanguageLabel(currentSource)}）"));
+            foreach (string code in targetCodes)
+                speechMode.Items.Add(new SpeechModeItem(code, $"译文 · {LanguageOrder.DisplayName(code)}（{code}）"));
+            if (!string.IsNullOrWhiteSpace(desired) && !targetCodes.Contains(desired, StringComparer.Ordinal))
+                speechMode.Items.Add(new SpeechModeItem(desired, $"译文 · {LanguageOrder.DisplayName(desired)}（{desired} · 未在译文顺序）"));
+
+            int match = 0;
+            if (!string.IsNullOrWhiteSpace(desired))
+            {
+                for (int i = 1; i < speechMode.Items.Count; i++)
+                {
+                    if (speechMode.Items[i] is SpeechModeItem item && item.TargetCode == desired) { match = i; break; }
+                }
+            }
+            speechMode.SelectedIndex = match;
+            selectedSpeechTarget = SelectedSpeechTarget;
+        }
+        finally
+        {
+            speechMode.EndUpdate();
+            refreshingSpeechUi = false;
+        }
+        ReloadSpeechVoiceChoices(preserveCurrent: true);
     }
 
-    private static string SelectedVoiceId(ComboBox picker) => (picker.SelectedItem as SpeechVoiceChoice)?.Id ?? "";
+    private void ReloadSpeechVoiceChoices(bool preserveCurrent)
+    {
+        string? target = selectedSpeechTarget;
+        var currentSource = (SourceLanguage)Math.Clamp(source.SelectedIndex, 0, 4);
+        var info = target is not null
+            ? SpeechLanguages.FromTargetCode(target)
+            : SpeechLanguages.FromSourceLanguage(currentSource);
+        var flag = info?.Flag ?? SpeechVoiceLanguages.None;
+
+        string preferredId = preserveCurrent ? selectedSpeechVoiceId : "";
+        var choices = SpeechVoiceCatalog.Choices(flag, (BailianRegion)bailianRegion.SelectedIndex, preferredId, voiceLibrary);
+
+        refreshingSpeechUi = true;
+        speechVoice.BeginUpdate();
+        try
+        {
+            speechVoice.Items.Clear();
+            speechVoice.Items.AddRange(choices);
+            int index = preferredId.Length > 0 ? Array.FindIndex(choices, choice => choice.Id == preferredId) : -1;
+            if (index < 0 && choices.Length > 1) index = 0;
+            speechVoice.SelectedIndex = index >= 0 ? index : choices.Length - 1;
+            selectedSpeechVoiceId = SelectedVoiceId(speechVoice);
+            help.SetToolTip(speechVoice, selectedSpeechVoiceId);
+        }
+        finally
+        {
+            speechVoice.EndUpdate();
+            refreshingSpeechUi = false;
+        }
+
+        voiceHint.Text = info is not null
+            ? $"已按当前播报语言（{info.Name}）筛选可用音色；音色复刻音色可在「音色管理」中勾选全部 16 种语言。"
+            : "当前语言将显示全部可用音色；实际发音效果请使用「试听」确认。";
+    }
 
     private void EditSpeechKeywords()
     {
@@ -683,30 +848,11 @@ internal sealed class SettingsWindow : Form
     private void LoadVoiceLibrary(SpeechSettings speech)
     {
         voiceLibrary = speech.Voices ?? [];
-        FillVoicePicker(voiceChinese, SpeechMode.ChineseOriginal, speech.ChineseVoice);
-        FillVoicePicker(voiceEnglish, SpeechMode.EnglishTranslation, speech.EnglishVoice);
-        FillVoicePicker(voiceJapanese, SpeechMode.JapaneseTranslation, speech.JapaneseVoice);
-    }
-
-    private void ReloadVoiceChoices()
-    {
-        FillVoicePicker(voiceChinese, SpeechMode.ChineseOriginal, SelectedVoiceId(voiceChinese));
-        FillVoicePicker(voiceEnglish, SpeechMode.EnglishTranslation, SelectedVoiceId(voiceEnglish));
-        FillVoicePicker(voiceJapanese, SpeechMode.JapaneseTranslation, SelectedVoiceId(voiceJapanese));
-    }
-
-    private void FillVoicePicker(ComboBox picker, SpeechMode mode, string selectedId)
-    {
-        var choices = SpeechVoiceCatalog.Choices(mode, (BailianRegion)bailianRegion.SelectedIndex, selectedId, voiceLibrary);
-        picker.BeginUpdate();
-        try
-        {
-            picker.Items.Clear();
-            picker.Items.AddRange(choices);
-            int selected = Array.FindIndex(choices, choice => choice.Id == selectedId);
-            picker.SelectedIndex = selected >= 0 ? selected : choices.Length - 1;
-        }
-        finally { picker.EndUpdate(); }
+        legacyChineseVoice = speech.ChineseVoice;
+        legacyEnglishVoice = speech.EnglishVoice;
+        legacyJapaneseVoice = speech.JapaneseVoice;
+        selectedSpeechVoiceId = speech.SelectMode((SourceLanguage)Math.Clamp(source.SelectedIndex, 0, 4)).Voice;
+        ReloadSpeechVoiceChoices(preserveCurrent: true);
     }
 
     private void SubtitleRow(SettingsPage page, string label, NumericUpDown number, int y, bool fineAtStart = false)
@@ -768,52 +914,144 @@ internal sealed class SettingsWindow : Form
 
     private void LoadValues(Settings settings)
     {
-        recognitionHotwords = settings.RecognitionHotwords;
-        recognitionHotwordsEnabled = settings.RecognitionHotwordsEnabled;
-        terminology = settings.Terminology;
-        RefreshHotwordButton();
-        appearance.SelectedMode = settings.Appearance;
-        ReloadDevices(settings.MicrophoneId);
-        if (!IncomingLoopbackCapture.UsesProcessLoopback) ReloadPlaybackDevices(playback, settings.IncomingPlaybackDeviceId);
-        incomingNoiseFilter.Checked = settings.IncomingStrongerNoiseFilter;
-        incomingSentenceSilence.Value = settings.IncomingSentenceSilenceMs;
-        ReloadSpeechDevices(settings.Speech);
-        speechEnabled.Checked = settings.Speech.Enabled;
-        speechMonitor.Checked = settings.Speech.MonitorEnabled;
-        speechMode.SelectedIndex = (int)settings.Speech.Mode;
-        speechVolume.Value = settings.Speech.VolumePercent;
-        speechRate.Value = settings.Speech.Rate;
-        speechKeywords = settings.Speech.Keywords;
-        speechExpression.SelectedItem = settings.Speech.Expression switch
+        loadingValues = true;
+        try
         {
-            SpeechExpression.Auto => speechExpression.Items[0],
-            SpeechExpression.Plain => speechExpression.Items[1],
-            var id => SpeechExpression.Tags.First(tag => tag.Id == id)
-        };
-        key = settings.KeyboardVirtualKey;
-        hotkey.Text = ((Keys)key).ToString();
-        vrMode.SelectedIndex = (int)settings.VrBinding;
-        launchWithSteamVr.Checked = settings.LaunchWithSteamVr;
-        overrideInput.Checked = settings.ExperimentalVrInputOverride;
-        maxRecording.Value = settings.MaxRecordingSeconds;
-        workspaceId.Text = settings.BailianWorkspaceId;
-        bailianRegion.SelectedIndex = (int)settings.BailianRegion;
-        LoadVoiceLibrary(settings.Speech.Validate());
-        bailianKey.Text = settings.BailianApiKey;
-        deepLKey.Text = settings.DeepLApiKey;
-        translationProvider.SelectedIndex = (int)settings.TranslationProvider;
-        source.SelectedIndex = (int)settings.SourceLanguage;
-        foreach (var target in settings.TargetLanguages) targets.AddLanguage(target, select: false);
-        chatEnabled.Checked = settings.ChatboxEnabled;
-        oscPort.Value = settings.OscPort;
-        subtitleEnabled.Checked = settings.Subtitles.Enabled;
-        original.Checked = settings.Subtitles.ShowOriginal;
-        duration.Value = (decimal)settings.Subtitles.DurationSeconds;
-        font.Value = settings.Subtitles.FontPercent;
-        opacity.Value = settings.Subtitles.OpacityPercent;
-        angle.Value = (decimal)settings.Subtitles.DownAngleDegrees;
-        distance.Value = (decimal)settings.Subtitles.DistanceMeters;
-        UpdatePreview();
+            recognitionHotwords = settings.RecognitionHotwords;
+            recognitionHotwordsEnabled = settings.RecognitionHotwordsEnabled;
+            terminology = settings.Terminology;
+            RefreshHotwordButton();
+            appearance.SelectedMode = settings.Appearance;
+            ReloadDevices(settings.MicrophoneId);
+            if (!IncomingLoopbackCapture.UsesProcessLoopback) ReloadPlaybackDevices(playback, settings.IncomingPlaybackDeviceId);
+            incomingNoiseFilter.Checked = settings.IncomingStrongerNoiseFilter;
+            incomingSentenceSilence.Value = settings.IncomingSentenceSilenceMs;
+            ReloadSpeechDevices(settings.Speech);
+            speechEnabled.Checked = settings.Speech.Enabled;
+            speechMonitor.Checked = settings.Speech.MonitorEnabled;
+            speechVolume.Value = settings.Speech.VolumePercent;
+            speechRate.Value = settings.Speech.Rate;
+            speechKeywords = settings.Speech.Keywords;
+            speechExpression.SelectedItem = settings.Speech.Expression switch
+            {
+                SpeechExpression.Auto => speechExpression.Items[0],
+                SpeechExpression.Plain => speechExpression.Items[1],
+                var id => SpeechExpression.Tags.First(tag => tag.Id == id)
+            };
+            key = settings.KeyboardVirtualKey;
+            hotkey.Text = ((Keys)key).ToString();
+            vrMode.SelectedIndex = (int)settings.VrBinding;
+            launchWithSteamVr.Checked = settings.LaunchWithSteamVr;
+            overrideInput.Checked = settings.ExperimentalVrInputOverride;
+            maxRecording.Value = settings.MaxRecordingSeconds;
+            workspaceId.Text = settings.BailianWorkspaceId;
+            bailianRegion.SelectedIndex = (int)settings.BailianRegion;
+            bailianKey.Text = settings.BailianApiKey;
+            deepLKey.Text = settings.DeepLApiKey;
+            translationProvider.SelectedIndex = (int)settings.TranslationProvider;
+            source.SelectedIndex = (int)settings.SourceLanguage;
+            foreach (var target in settings.TargetLanguages) targets.AddLanguage(target, select: false);
+            var validatedSpeech = settings.Speech.Validate();
+            voiceLibrary = validatedSpeech.Voices ?? [];
+            legacyChineseVoice = validatedSpeech.ChineseVoice;
+            legacyEnglishVoice = validatedSpeech.EnglishVoice;
+            legacyJapaneseVoice = validatedSpeech.JapaneseVoice;
+            selectedSpeechTarget = validatedSpeech.EffectiveTarget;
+            selectedSpeechVoiceId = validatedSpeech.SelectMode(settings.SourceLanguage).Voice;
+            RefreshSpeechModes(preserveSelection: false, explicitTarget: selectedSpeechTarget);
+            chatEnabled.Checked = settings.ChatboxEnabled;
+            chatMode.SelectedIndex = (int)settings.ChatboxMode;
+            chatSplitLong.Checked = settings.ChatboxSplitLongMessages;
+            oscPort.Value = settings.OscPort;
+            subtitleEnabled.Checked = settings.Subtitles.Enabled;
+            original.Checked = settings.Subtitles.ShowOriginal;
+            duration.Value = (decimal)settings.Subtitles.DurationSeconds;
+            font.Value = settings.Subtitles.FontPercent;
+            opacity.Value = settings.Subtitles.OpacityPercent;
+            angle.Value = (decimal)settings.Subtitles.DownAngleDegrees;
+            distance.Value = (decimal)settings.Subtitles.DistanceMeters;
+            SyncDesktopSubtitleControls(settings.DesktopSubtitles);
+            UpdatePreview();
+        }
+        finally { loadingValues = false; }
+    }
+
+    private DesktopSubtitleSettings ReadDesktopSubtitles(int? x, int? y) => new()
+    {
+        Enabled = desktopEnabled.Checked,
+        ClickThrough = desktopClickThrough.Checked,
+        ShowOriginal = desktopOriginal.Checked,
+        FontSize = (int)desktopFont.Value,
+        OpacityPercent = (int)desktopOpacity.Value,
+        Width = (int)desktopWidth.Value,
+        X = x,
+        Y = y
+    };
+
+    private void SyncDesktopSubtitleControls(DesktopSubtitleSettings settings)
+    {
+        bool previous = loadingValues;
+        loadingValues = true;
+        try
+        {
+            desktopEnabled.Checked = settings.Enabled;
+            desktopClickThrough.Checked = settings.ClickThrough;
+            desktopOriginal.Checked = settings.ShowOriginal;
+            desktopFont.Value = settings.FontSize;
+            desktopOpacity.Value = settings.OpacityPercent;
+            desktopWidth.Value = settings.Width;
+        }
+        finally { loadingValues = previous; }
+    }
+
+    private void ApplyDesktopSubtitleLive()
+    {
+        if (loadingValues) return;
+        var current = runtime.Current.DesktopSubtitles;
+        runtime.ApplyDesktopSubtitles(ReadDesktopSubtitles(current.X, current.Y));
+    }
+
+    public void ToggleDesktopSubtitles()
+    {
+        var updated = runtime.Current.DesktopSubtitles with { Enabled = !runtime.Current.DesktopSubtitles.Enabled };
+        SyncDesktopSubtitleControls(updated);
+        runtime.ApplyDesktopSubtitles(updated);
+        PersistDesktopSubtitles(updated);
+    }
+
+    public void ToggleDesktopSubtitleClickThrough()
+    {
+        var updated = runtime.Current.DesktopSubtitles with { ClickThrough = !runtime.Current.DesktopSubtitles.ClickThrough };
+        SyncDesktopSubtitleControls(updated);
+        runtime.ApplyDesktopSubtitles(updated);
+        PersistDesktopSubtitles(updated);
+    }
+
+    public void ResetDesktopSubtitlePosition()
+    {
+        var updated = runtime.Current.DesktopSubtitles with { X = null, Y = null };
+        runtime.ApplyDesktopSubtitles(updated);
+        SaveDesktopSubtitlePosition(null, null);
+    }
+
+    public void SaveDesktopSubtitlePosition(int? x, int? y)
+    {
+        var updated = runtime.Current.DesktopSubtitles with { X = x, Y = y };
+        runtime.ApplyDesktopSubtitles(updated);
+        try { store.SaveDesktopSubtitlePosition(x, y); }
+        catch (Exception error) when (error is FormatException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException)
+        {
+            log.Write($"桌面字幕位置保存失败（0x{error.HResult:X8}）。");
+        }
+    }
+
+    private void PersistDesktopSubtitles(DesktopSubtitleSettings updated)
+    {
+        try { store.Save(runtime.Current with { DesktopSubtitles = updated }); }
+        catch (Exception error) when (error is FormatException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException)
+        {
+            log.Write($"桌面字幕设置保存失败（0x{error.HResult:X8}）。");
+        }
     }
 
     private SubtitleSettings ReadSubtitles() => new()
@@ -822,16 +1060,35 @@ internal sealed class SettingsWindow : Form
         FontPercent = (int)font.Value, OpacityPercent = (int)opacity.Value, DownAngleDegrees = (double)angle.Value, DistanceMeters = (double)distance.Value
     };
 
-    private SpeechSettings ReadSpeech() => new()
+    private SpeechSettings ReadSpeech()
     {
-        Enabled = speechEnabled.Checked, Mode = (SpeechMode)speechMode.SelectedIndex,
-        ChineseVoice = SelectedVoiceId(voiceChinese), EnglishVoice = SelectedVoiceId(voiceEnglish), JapaneseVoice = SelectedVoiceId(voiceJapanese),
-        Voices = voiceLibrary,
-        Rate = speechRate.Value, Keywords = speechKeywords,
-        Expression = SelectedExpression,
-        VolumePercent = (int)speechVolume.Value, OutputDeviceId = (speechOutput.SelectedItem as CaptureDevice)?.Id,
-        MonitorEnabled = speechMonitor.Checked, MonitorDeviceId = (speechMonitorDevice.SelectedItem as CaptureDevice)?.Id
-    };
+        string? target = SelectedSpeechTarget;
+        string voiceId = SelectedVoiceId(speechVoice);
+        var mode = target switch
+        {
+            "EN-US" => SpeechMode.EnglishTranslation,
+            "JA" => SpeechMode.JapaneseTranslation,
+            _ => SpeechMode.ChineseOriginal
+        };
+        return new()
+        {
+            Enabled = speechEnabled.Checked,
+            Mode = mode,
+            TargetLanguage = target,
+            Voice = voiceId,
+            ChineseVoice = legacyChineseVoice,
+            EnglishVoice = legacyEnglishVoice,
+            JapaneseVoice = legacyJapaneseVoice,
+            Voices = voiceLibrary,
+            Rate = speechRate.Value,
+            Keywords = speechKeywords,
+            Expression = SelectedExpression,
+            VolumePercent = (int)speechVolume.Value,
+            OutputDeviceId = (speechOutput.SelectedItem as CaptureDevice)?.Id,
+            MonitorEnabled = speechMonitor.Checked,
+            MonitorDeviceId = (speechMonitorDevice.SelectedItem as CaptureDevice)?.Id
+        };
+    }
 
     private string SelectedExpression => speechExpression.SelectedItem is SpeechTag tag ? tag.Id :
         speechExpression.SelectedIndex == 1 ? SpeechExpression.Plain : SpeechExpression.Auto;
@@ -860,6 +1117,7 @@ internal sealed class SettingsWindow : Form
                 Appearance = appearance.SelectedMode,
                 MicrophoneId = SelectedMicrophone, KeyboardVirtualKey = key, VrBinding = (VrBindingMode)vrMode.SelectedIndex,
                 LaunchWithSteamVr = launchWithSteamVr.Checked,
+                AutoCheckUpdates = runtime.Current.AutoCheckUpdates,
                 IncomingPlaybackDeviceId = IncomingLoopbackCapture.UsesProcessLoopback ? runtime.Current.IncomingPlaybackDeviceId : SelectedPlayback,
                 IncomingStrongerNoiseFilter = incomingNoiseFilter.Checked,
                 IncomingSentenceSilenceMs = (int)incomingSentenceSilence.Value,
@@ -870,7 +1128,13 @@ internal sealed class SettingsWindow : Form
                 SourceLanguage = (SourceLanguage)source.SelectedIndex, TargetLanguages = targets.Codes.ToArray(),
                 RecognitionHotwords = recognitionHotwords, RecognitionHotwordsEnabled = recognitionHotwordsEnabled,
                 Terminology = terminology,
-                ChatboxEnabled = chatEnabled.Checked, OscPort = (int)oscPort.Value, Subtitles = ReadSubtitles(), Speech = ReadSpeech()
+                ChatboxEnabled = chatEnabled.Checked,
+                ChatboxMode = (ChatboxContentMode)chatMode.SelectedIndex,
+                ChatboxSplitLongMessages = chatSplitLong.Checked,
+                OscPort = (int)oscPort.Value,
+                Subtitles = ReadSubtitles(),
+                DesktopSubtitles = ReadDesktopSubtitles(runtime.Current.DesktopSubtitles.X, runtime.Current.DesktopSubtitles.Y),
+                Speech = ReadSpeech()
             });
             runtime.Apply(updated, clearError: true);
             savedLayout = currentLayout;
@@ -1025,6 +1289,128 @@ internal sealed class SettingsWindow : Form
         window.Show(this);
     }
 
+    public UpdateCheckResult? AvailableUpdate => availableUpdate;
+
+    public void StartBackgroundUpdateCheck()
+    {
+        if (backgroundUpdateStarted) return;
+        backgroundUpdateStarted = true;
+        _ = Task.Run(async () =>
+        {
+            GitHubReleaseUpdater.CleanOldInstallers(updatesDirectory);
+            if (!runtime.Current.AutoCheckUpdates) return;
+            await Task.Delay(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            if (IsDisposed || Disposing || !runtime.Current.AutoCheckUpdates) return;
+            try
+            {
+                var result = await updater.CheckForUpdateAsync(currentVersion, CancellationToken.None).ConfigureAwait(false);
+                if (!result.HasUpdate || IsDisposed || Disposing) return;
+                BeginInvoke(() =>
+                {
+                    if (IsDisposed) return;
+                    availableUpdate = result;
+                    RefreshUpdateButton();
+                    log.Write($"检测到新版本：v{result.LatestVersion}");
+                });
+            }
+            catch (Exception error)
+            {
+                log.Write($"自动检查更新未完成：{error.Message}");
+            }
+        });
+    }
+
+    public async void CheckForUpdatesInteractive()
+    {
+        if (updateDialog is { IsDisposed: false } existing)
+        {
+            existing.Activate();
+            return;
+        }
+        if (checkingUpdate) return;
+        if (availableUpdate is { HasUpdate: true } cached)
+        {
+            ShowUpdateDialog(cached);
+            return;
+        }
+
+        checkingUpdate = true;
+        updateButton.Enabled = false;
+        updateButton.Text = "检查中…";
+        try
+        {
+            var result = await updater.CheckForUpdateAsync(currentVersion, CancellationToken.None);
+            if (IsDisposed) return;
+            availableUpdate = result.HasUpdate ? result : null;
+            RefreshUpdateButton();
+            ShowUpdateDialog(result);
+        }
+        catch (Exception error)
+        {
+            if (IsDisposed) return;
+            string reason = error is ServiceException ? error.Message : $"检查更新失败（0x{error.HResult:X8}）。";
+            log.Write(reason);
+            if (MessageBox.Show(this, $"{reason}{Environment.NewLine}{Environment.NewLine}是否打开 GitHub 发布页手动查看？",
+                "检查更新", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
+            {
+                UpdateDialog.OpenReleasePage(this, GitHubReleaseUpdater.DefaultReleasesPageUrl);
+            }
+        }
+        finally
+        {
+            checkingUpdate = false;
+            if (!IsDisposed)
+            {
+                updateButton.Enabled = true;
+                RefreshUpdateButton();
+            }
+        }
+    }
+
+    private void ShowUpdateDialog(UpdateCheckResult result)
+    {
+        if (!Visible)
+        {
+            Show();
+            RestoreFromMinimized();
+        }
+        Activate();
+        using var dialog = new UpdateDialog(Font, updater, result, updatesDirectory,
+            runtime.Current.AutoCheckUpdates, SetAutoCheckUpdates);
+        updateDialog = dialog;
+        try
+        {
+            if (dialog.ShowDialog(this) == DialogResult.OK && dialog.DownloadedInstallerPath is { } installerPath)
+            {
+                log.Write($"准备退出并启动更新安装包：{Path.GetFileName(installerPath)}");
+                onLaunchInstaller?.Invoke(installerPath);
+            }
+        }
+        finally { updateDialog = null; }
+    }
+
+    private void SetAutoCheckUpdates(bool enabled)
+    {
+        var updated = runtime.Current with { AutoCheckUpdates = enabled };
+        runtime.Apply(updated);
+        try { store.Save(updated); }
+        catch (Exception error) when (error is FormatException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException)
+        {
+            log.Write($"自动检查更新设置保存失败（0x{error.HResult:X8}）。");
+        }
+    }
+
+    private void RefreshUpdateButton()
+    {
+        if (checkingUpdate) return;
+        bool hasUpdate = availableUpdate is { HasUpdate: true };
+        updateButton.Text = hasUpdate ? "发现新版本" : "检查更新";
+        updateButton.ForeColor = hasUpdate ? UiTheme.AccentText : UiTheme.Ink;
+        help.SetToolTip(updateButton, hasUpdate
+            ? $"发现新版本 v{availableUpdate!.LatestVersion}，点击下载安装"
+            : $"当前版本 v{currentVersion}，点击检查 GitHub Releases 更新");
+    }
+
     private void OpenConfigFolder()
     {
         try
@@ -1107,7 +1493,7 @@ internal sealed class SettingsWindow : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { refresh.Dispose(); help.Dispose(); }
+        if (disposing) { refresh.Dispose(); help.Dispose(); updater.Dispose(); }
         base.Dispose(disposing);
         if (disposing) { bodyFont.Dispose(); hintFont.Dispose(); titleFont.Dispose(); brandFont.Dispose(); }
     }

@@ -16,6 +16,8 @@ public enum TranslationProvider
     [JsonStringEnumMemberName("qwen-mt-lite")] QwenMtLite
 }
 
+public enum ChatboxContentMode { Bilingual, TranslationOnly, OriginalOnly }
+
 public sealed record Settings
 {
     public const int MinIncomingSentenceSilenceMs = 200;
@@ -29,6 +31,7 @@ public sealed record Settings
     public int KeyboardVirtualKey { get; init; } = 0x77;
     public VrBindingMode VrBinding { get; init; } = VrBindingMode.Chord;
     public bool LaunchWithSteamVr { get; init; }
+    public bool AutoCheckUpdates { get; init; } = true;
     public bool ExperimentalVrInputOverride { get; init; }
     public int MaxRecordingSeconds { get; init; } = 12;
     public string BailianWorkspaceId { get; init; } = "";
@@ -42,8 +45,11 @@ public sealed record Settings
     public TerminologySettings Terminology { get; init; } = TerminologySettings.Empty;
     public string[] TargetLanguages { get; init; } = ["EN-US", "JA"];
     public bool ChatboxEnabled { get; init; } = true;
+    public ChatboxContentMode ChatboxMode { get; init; } = ChatboxContentMode.Bilingual;
+    public bool ChatboxSplitLongMessages { get; init; } = true;
     public int OscPort { get; init; } = 9000;
     public SubtitleSettings Subtitles { get; init; } = new();
+    public DesktopSubtitleSettings DesktopSubtitles { get; init; } = new();
     public SpeechSettings Speech { get; init; } = new();
 
     public Settings Validate()
@@ -52,14 +58,16 @@ public sealed record Settings
         if (KeyboardVirtualKey is < 0x08 or > 0xFE) throw new FormatException("键盘虚拟键码超出范围。");
         if (!Enum.IsDefined(VrBinding) || !Enum.IsDefined(SourceLanguage)) throw new FormatException("输入模式或语音语言无效。");
         if (!Enum.IsDefined(BailianRegion) || !Enum.IsDefined(TranslationProvider)) throw new FormatException("百炼地域或翻译服务无效。");
+        if (!Enum.IsDefined(ChatboxMode)) throw new FormatException("Chatbox 发送内容模式无效。");
         if (IncomingSentenceSilenceMs is < MinIncomingSentenceSilenceMs or > MaxIncomingSentenceSilenceMs)
             throw new FormatException($"来话断句间隔应为 {MinIncomingSentenceSilenceMs}–{MaxIncomingSentenceSilenceMs} 毫秒。");
         if (MaxRecordingSeconds is < 1 or > 60) throw new FormatException("录音上限应为 1–60 秒。");
         if (OscPort is < 1 or > 65535) throw new FormatException("OSC 端口应为 1–65535。");
-        if (BailianWorkspaceId is null || BailianApiKey is null || DeepLApiKey is null || TargetLanguages is null || Subtitles is null || Speech is null)
+        if (BailianWorkspaceId is null || BailianApiKey is null || DeepLApiKey is null || TargetLanguages is null || Subtitles is null || DesktopSubtitles is null || Speech is null)
             throw new FormatException("必填配置字段不能为 null。");
         string[] targets = TargetLanguages.Select(NormalizeTarget).Distinct(StringComparer.Ordinal).ToArray();
         Subtitles.Validate();
+        DesktopSubtitles.Validate();
         if (RecognitionHotwords is null) throw new FormatException("识别热词不能为 null。");
         if (Terminology is null) throw new FormatException("术语设置不能为 null。");
         return this with { BailianWorkspaceId = BailianEndpoints.NormalizeWorkspaceId(BailianWorkspaceId), BailianApiKey = BailianApiKey.Trim(),
@@ -93,6 +101,24 @@ public sealed record SubtitleSettings
             !double.IsFinite(DownAngleDegrees) || DownAngleDegrees is < -30 or > 60 ||
             !double.IsFinite(DistanceMeters) || DistanceMeters is < 0.5 or > 5)
             throw new FormatException("VR 字幕参数超出设置范围。");
+    }
+}
+
+public sealed record DesktopSubtitleSettings
+{
+    public bool Enabled { get; init; }
+    public bool ClickThrough { get; init; }
+    public bool ShowOriginal { get; init; } = true;
+    public int FontSize { get; init; } = 18;
+    public int OpacityPercent { get; init; } = 85;
+    public int Width { get; init; } = 640;
+    public int? X { get; init; }
+    public int? Y { get; init; }
+
+    public void Validate()
+    {
+        if (FontSize is < 12 or > 42 || OpacityPercent is < 20 or > 100 || Width is < 280 or > 1600)
+            throw new FormatException("桌面字幕参数超出设置范围。");
     }
 }
 
@@ -141,6 +167,46 @@ public sealed class SettingsStore(string path)
                 if (!property.Name.Equals("window", StringComparison.OrdinalIgnoreCase)) property.WriteTo(writer);
             writer.WritePropertyName("window");
             JsonSerializer.Serialize(writer, layout, JsonOptions);
+            writer.WriteEndObject();
+        });
+    }
+
+    public void SaveDesktopSubtitlePosition(int? x, int? y)
+    {
+        if (!File.Exists(Path)) { Save(new Settings { DesktopSubtitles = new() { X = x, Y = y } }); return; }
+        using var document = ReadExistingDocument(out var current);
+        WriteAtomically(stream =>
+        {
+            using var writer = new Utf8JsonWriter(stream, new() { Indented = true });
+            writer.WriteStartObject();
+            JsonElement? existingDesktop = null;
+            foreach (var property in document.RootElement.EnumerateObject())
+            {
+                if (property.Name.Equals("desktopSubtitles", StringComparison.OrdinalIgnoreCase))
+                    existingDesktop = property.Value;
+                else
+                    property.WriteTo(writer);
+            }
+            writer.WritePropertyName("desktopSubtitles");
+            if (existingDesktop is { ValueKind: JsonValueKind.Object } desktopObj)
+            {
+                writer.WriteStartObject();
+                foreach (var property in desktopObj.EnumerateObject())
+                {
+                    if (!property.Name.Equals("x", StringComparison.OrdinalIgnoreCase) &&
+                        !property.Name.Equals("y", StringComparison.OrdinalIgnoreCase))
+                        property.WriteTo(writer);
+                }
+                if (x is { } xv) writer.WriteNumber("x", xv);
+                else writer.WriteNull("x");
+                if (y is { } yv) writer.WriteNumber("y", yv);
+                else writer.WriteNull("y");
+                writer.WriteEndObject();
+            }
+            else
+            {
+                JsonSerializer.Serialize(writer, current.DesktopSubtitles with { X = x, Y = y }, JsonOptions);
+            }
             writer.WriteEndObject();
         });
     }

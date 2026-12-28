@@ -21,16 +21,23 @@ internal sealed partial class DesktopRuntime : IDisposable
         [new("EN-US", "Want to go see the ocean?"), new("JA", "海を見に行かない？")]);
     private static readonly string PreviewTranslations = SubtitlePresentation.Text(PreviewExample, showOriginal: false);
     private static readonly string PreviewWithOriginal = SubtitlePresentation.Text(PreviewExample, showOriginal: true);
+    private static readonly SubtitleDisplay PreviewDisplayTranslations = new([new(PreviewTranslations)]);
+    private static readonly SubtitleDisplay PreviewDisplayWithOriginal = new([new(PreviewExample.Original, IsMuted: true), new(PreviewTranslations)]);
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private readonly CancellationTokenSource exiting = new();
     private readonly AutoResetEvent controlSignal = new(false);
     private readonly ConcurrentQueue<Action> controls = new();
     private readonly TriggerGate gate = new();
     private readonly SubtitlePresentation subtitles = new();
+    private readonly ChatboxDispatcher chatboxQueue = new();
+    private SubtitleDisplay desktopDisplay = SubtitleDisplay.Empty;
+    public event Action? DesktopSubtitleChanged;
     private readonly BailianClient asr;
     private readonly BailianTtsClient tts = new();
     private readonly HttpClient http = CreateHttpClient();
     private readonly HttpClient incomingHttp = CreateHttpClient();
+    private readonly TranslationContextBuffer outgoingContext = new();
+    private readonly TranslationContextBuffer incomingContext = new();
     private readonly TranslationClient translate;
     private readonly TranslationClient incomingTranslate;
     private readonly IncomingPauseGate incomingPause = new();
@@ -65,8 +72,8 @@ internal sealed partial class DesktopRuntime : IDisposable
         this.log = log;
         settings = initial;
         asr = new(log: log.Write);
-        translate = new(http);
-        incomingTranslate = new(incomingHttp);
+        translate = new(http, context: outgoingContext);
+        incomingTranslate = new(incomingHttp, context: incomingContext);
         vr = new(log.Write, message => ReportError(new ServiceException(message), "SteamVR"));
         worker = new Thread(Run) { IsBackground = true, Name = "VRC SteamVR/Input" };
         worker.Start();
@@ -87,6 +94,7 @@ internal sealed partial class DesktopRuntime : IDisposable
 
     public Settings Current => Volatile.Read(ref settings);
     public DesktopStatus Status => Volatile.Read(ref status);
+    public SubtitleDisplay DesktopDisplay => Volatile.Read(ref desktopDisplay);
     public int Meter => Volatile.Read(ref meter);
     public bool MicTestActive => Volatile.Read(ref micTest) is { IsCompleted: false };
     public void Apply(Settings value, bool clearError = false)
@@ -94,7 +102,15 @@ internal sealed partial class DesktopRuntime : IDisposable
         var previous = Interlocked.Exchange(ref settings, value);
         if (clearError) Post(() => SetStatus(s => s with { Error = "" }));
         if (previous.Speech.Enabled && !value.Speech.Enabled) Post(() => InterruptSpeech("自动播报已关闭"));
+        if (previous.ChatboxEnabled && !value.ChatboxEnabled) Post(chatboxQueue.Clear);
+        if (previous.DesktopSubtitles != value.DesktopSubtitles)
+        {
+            Post(() => UpdateOverlay(Current.Subtitles, vr.Connected));
+            DesktopSubtitleChanged?.Invoke();
+        }
     }
+    public void ApplyDesktopSubtitles(DesktopSubtitleSettings value) =>
+        Apply(Current with { DesktopSubtitles = value });
     public void Preview(SubtitleSettings? value) => Volatile.Write(ref preview, value);
     public void SetKeyboardPaused(bool paused) => Volatile.Write(ref keyboardPaused, paused);
     public void OpenBindings() => Post(() =>
@@ -104,12 +120,14 @@ internal sealed partial class DesktopRuntime : IDisposable
     });
     public void StopMicTest() => Post(StopTest);
     public void StopSpeech() => Post(() => InterruptSpeech("已停止"));
-    public void PreviewSpeech(SpeechSettings options) => Post(() =>
+    public void PreviewSpeech(SpeechSettings options, SourceLanguage? sourceLanguage = null) => Post(() =>
     {
         if (gate.Capturing) { SetSpeechStatus("请在本次录音结束后试听", false); return; }
         SetStatus(s => s with { Error = "" });
         InterruptSpeech();
-        StartSpeech(options.PreviewSpeech(), Current with { Speech = options }, Stopwatch.GetTimestamp(), "试听");
+        var effectiveSource = sourceLanguage ?? Current.SourceLanguage;
+        var snapshot = Current with { Speech = options, SourceLanguage = effectiveSource };
+        StartSpeech(options.PreviewSpeech(effectiveSource), snapshot, Stopwatch.GetTimestamp(), "试听");
     });
     public void SetIncoming(bool enabled, string? playbackDeviceId, bool strongerNoiseFilter) => Post(() =>
     {
@@ -117,13 +135,14 @@ internal sealed partial class DesktopRuntime : IDisposable
         else StopIncoming("已关闭");
     });
 
-    public void TestChatbox(int port) => Post(() =>
+    public void TestChatbox(int port, ChatboxContentMode mode = ChatboxContentMode.Bilingual, bool splitLong = false) => Post(() =>
     {
         SetStatus(s => s with { Error = "", TranslationNotice = "" });
-        SendChatbox(() => Chatbox.Format(Chatbox.Example), port);
+        EnqueueChatbox(() => Chatbox.FormatChunks(Chatbox.Example, mode, splitLong), port, mode);
     });
 
-    public async Task<bool> SendManualChatboxAsync(string text, int port)
+    public async Task<bool> SendManualChatboxAsync(string text, int port,
+        ChatboxContentMode mode = ChatboxContentMode.Bilingual, bool splitLong = false)
     {
         string original = Chatbox.NormalizeManualText(text);
         if (original.Length == 0) return false;
@@ -163,8 +182,8 @@ internal sealed partial class DesktopRuntime : IDisposable
                 ReportError(new ServiceException(string.Join("  ", batch.Errors)), "文字翻译");
             ShowTranslationNotices(batch.Notices);
             var outgoing = new VoiceResult(original, batch.Results);
-            bool sent = SendChatbox(() => Chatbox.FormatManual(original, batch.Results), port);
-            PresentOutgoing(outgoing, Current.Subtitles);
+            bool sent = EnqueueChatbox(() => Chatbox.FormatManualChunks(original, batch.Results, mode, splitLong), port, mode);
+            PresentOutgoing(outgoing, Current);
             result.SetResult(sent);
             if (batch.RequestedTermCount > 0)
                 log.Write($"手动文字至译文：{elapsed:F0} 毫秒，术语 {batch.RequestedTermCount} 条");
@@ -183,7 +202,7 @@ internal sealed partial class DesktopRuntime : IDisposable
                 return;
             }
             InterruptSpeech();
-            if (snapshot.Speech.SelectMode().Target is not null) PrepareSpeech(snapshot, speechGeneration);
+            if (snapshot.Speech.SelectMode(snapshot.SourceLanguage).Target is not null) PrepareSpeech(snapshot, speechGeneration);
             reservation.SetResult(speechGeneration);
         });
         return reservation.Task.WaitAsync(cancellation);
@@ -277,7 +296,7 @@ internal sealed partial class DesktopRuntime : IDisposable
 
         var now = clock.Elapsed;
         var vrStatus = vr.Poll(now, inputSettings);
-        if (!vrStatus.Connected) subtitles.Clear();
+        if (!vrStatus.Connected && !current.DesktopSubtitles.Enabled) subtitles.Clear();
         string vrText = vrStatus.Connected ? "SteamVR 已连接 · " + vrStatus.Text : vrStatus.Text;
         var keyboard = Volatile.Read(ref keyboardPaused) && gate.Owner != TriggerSource.Keyboard
             ? default : TriggerState.Digital((GetAsyncKeyState(inputSettings.KeyboardVirtualKey) & 0x8000) != 0);
@@ -308,8 +327,9 @@ internal sealed partial class DesktopRuntime : IDisposable
         }
 
         if (active is { Work.IsCompleted: true }) CompleteTake(current);
+        FlushChatboxQueue(now);
         UpdateSpeech();
-        UpdateIncoming(current.Subtitles, vrStatus.Connected);
+        UpdateIncoming(current.Subtitles, current.DesktopSubtitles.Enabled, vrStatus.Connected);
         UpdateOverlay(current.Subtitles, vrStatus.Connected);
         var phase = active?.Phase ?? VoicePhase.Idle;
         if (status.Phase != phase && phase == VoicePhase.Idle) log.Write("已恢复待机。");
@@ -365,7 +385,8 @@ internal sealed partial class DesktopRuntime : IDisposable
 
     private void StartSpeech(SpeechSelection selection, Settings snapshot, long readyAt, string source, PreparedSocket? prepared = null)
     {
-        log.Write($"{source} · {snapshot.Speech.SelectMode().Language} · 语气 {selection.Tag?.Label ?? "原声"} · {snapshot.Speech.Rate:0.00}×");
+        string lang = snapshot.Speech.SelectMode(snapshot.SourceLanguage).Language;
+        log.Write($"{source} · {(lang.Length == 0 ? "自动" : lang)} · 语气 {selection.Tag?.Label ?? "原声"} · {snapshot.Speech.Rate:0.00}×");
         playback = new SpeechPlayback(tts, selection, snapshot, readyAt, log.Write, prepared);
         SetSpeechStatus("正在合成", true);
     }
@@ -446,6 +467,7 @@ internal sealed partial class DesktopRuntime : IDisposable
         stoppingIncoming = listener;
         incoming = null;
         subtitles.ClearIncoming();
+        incomingContext.Clear();
         listener.Stop();
         SetIncomingStatus(false, reason);
         log.Write($"已停止来话翻译（{reason}）。");
@@ -462,7 +484,7 @@ internal sealed partial class DesktopRuntime : IDisposable
         }
     }
 
-    private void UpdateIncoming(SubtitleSettings current, bool connected)
+    private void UpdateIncoming(SubtitleSettings current, bool desktopEnabled, bool connected)
     {
         ReapStoppedIncoming();
         if (incoming is not { } listener) return;
@@ -480,12 +502,13 @@ internal sealed partial class DesktopRuntime : IDisposable
             }
             return;
         }
-        if (!current.Enabled) { StopIncoming("已关闭 · 头显字幕已停用"); return; }
+        if (!current.Enabled && !desktopEnabled) { StopIncoming("已关闭 · 字幕已停用"); return; }
 
         string detail = listener.Status;
-        if (!connected) detail += " · SteamVR 未连接";
+        if (!connected && !desktopEnabled) detail += " · SteamVR 未连接";
         SetIncomingStatus(true, detail);
-        if (listener.TakeNext() is { } translation && connected)
+        bool canDisplay = (current.Enabled && connected) || desktopEnabled;
+        if (listener.TakeNext() is { } translation && canDisplay)
             subtitles.ReplaceIncoming(translation.Text, clock.Elapsed - Stopwatch.GetElapsedTime(translation.ReadyAt),
                 current.DurationSeconds, translation.RecognizedAt);
     }
@@ -525,18 +548,23 @@ internal sealed partial class DesktopRuntime : IDisposable
                 log.Write("识别结果为空。");
                 return;
             }
-            if (current.ChatboxEnabled) SendChatbox(() => Chatbox.Format(result), current.OscPort);
-            PresentOutgoing(result, current.Subtitles);
+            if (current.ChatboxEnabled)
+                EnqueueChatbox(() => Chatbox.FormatChunks(result, current.ChatboxMode, current.ChatboxSplitLongMessages),
+                    current.OscPort, current.ChatboxMode);
+            PresentOutgoing(result, current);
         }
         catch (OperationCanceledException) { DiscardPreparedSpeech(activeSpeechGeneration); log.Write("录音已取消。"); }
         catch (Exception error) { DiscardPreparedSpeech(activeSpeechGeneration); ReportError(error, "语音处理"); }
     }
 
-    private void PresentOutgoing(VoiceResult result, SubtitleSettings options)
+    private void PresentOutgoing(VoiceResult result, Settings options)
     {
-        if (!options.Enabled || Volatile.Read(ref preview) is not null) return;
-        if (vr.Connected) subtitles.Replace(result, clock.Elapsed + TimeSpan.FromSeconds(options.DurationSeconds));
-        else if (result.Translations.Count > 0)
+        if (Volatile.Read(ref preview) is not null) return;
+        bool vrReady = options.Subtitles.Enabled && vr.Connected;
+        bool desktopReady = options.DesktopSubtitles.Enabled;
+        if (vrReady || desktopReady)
+            subtitles.Replace(result, clock.Elapsed + TimeSpan.FromSeconds(options.Subtitles.DurationSeconds));
+        else if (options.Subtitles.Enabled && result.Translations.Count > 0)
             ReportError(new ServiceException("SteamVR 未连接，无法显示本次字幕。"), "VR 字幕");
     }
 
@@ -547,19 +575,58 @@ internal sealed partial class DesktopRuntime : IDisposable
         if (message.Length != 0) log.Write(message);
     }
 
-    private bool SendChatbox(Func<string> format, int port)
+    private bool EnqueueChatbox(Func<IReadOnlyList<string>> formatChunks, int port, ChatboxContentMode mode)
     {
         try
         {
-            string message = format();
-            if (string.IsNullOrWhiteSpace(message)) return false;
-            Chatbox.Send(message, port);
-            SetStatus(s => s with { ChatboxState = "OSC 已发送（本机）", ChatboxText = message });
-            log.Write("OSC 已发送（本机）。");
+            var chunks = formatChunks();
+            if (chunks.Count == 0)
+            {
+                if (mode == ChatboxContentMode.TranslationOnly)
+                {
+                    SetStatus(s => s with { ChatboxState = "仅译文模式 · 无可用译文" });
+                    log.Write("仅译文模式：本次无可用译文，未发送 Chatbox。");
+                }
+                return false;
+            }
+            int queued = chatboxQueue.Enqueue(chunks, port, replaceQueued: true);
+            if (queued == 0) return false;
+            bool dispatchedNow = FlushChatboxQueue(clock.Elapsed);
+            if (!dispatchedNow && chatboxQueue.PendingCount > 0)
+            {
+                SetStatus(s => s with { ChatboxState = $"OSC 排队中（剩余 {chatboxQueue.PendingCount} 条）" });
+                log.Write($"OSC 已加入节流队列（共 {queued} 条，等待发送间隔）。");
+            }
             return true;
         }
         catch (Exception error)
         {
+            chatboxQueue.Clear();
+            SetStatus(s => s with { ChatboxState = "OSC 发送失败" });
+            ReportError(error, "Chatbox");
+            return false;
+        }
+    }
+
+    private bool FlushChatboxQueue(TimeSpan now)
+    {
+        if (!chatboxQueue.TryDequeueReady(now, out var item)) return false;
+        try
+        {
+            Chatbox.Send(item.Text, item.Port);
+            int remaining = chatboxQueue.PendingCount;
+            string state = item.ChunkTotal > 1 && remaining > 0
+                ? $"OSC 已发送（{item.ChunkIndex}/{item.ChunkTotal}）· 排队 {remaining} 条"
+                : item.ChunkTotal > 1
+                    ? $"OSC 已发送（{item.ChunkIndex}/{item.ChunkTotal}）"
+                    : "OSC 已发送（本机）";
+            SetStatus(s => s with { ChatboxState = state, ChatboxText = item.Text });
+            log.Write($"{state}。");
+            return true;
+        }
+        catch (Exception error)
+        {
+            chatboxQueue.Clear();
             SetStatus(s => s with { ChatboxState = "OSC 发送失败" });
             ReportError(error, "Chatbox");
             return false;
@@ -574,6 +641,14 @@ internal sealed partial class DesktopRuntime : IDisposable
             if (draft is not null) subtitles.Clear();
             wasPreviewing = draft is not null;
         }
+
+        var now = clock.Elapsed;
+        var desktopSettings = Current.DesktopSubtitles;
+        var nextDesktop = !desktopSettings.Enabled || draft is not null
+            ? SubtitleDisplay.Empty
+            : subtitles.DisplayAt(now, desktopSettings.ShowOriginal);
+        bool shownAny = desktopSettings.Enabled && !nextDesktop.IsEmpty;
+
         if (!connected)
         {
             overlayRetryMs = 0;
@@ -586,35 +661,44 @@ internal sealed partial class DesktopRuntime : IDisposable
             {
                 ClearOverlayError();
             }
-            return;
         }
-        var now = clock.Elapsed;
-        if (overlayRetryMs > 0 && now < nextOverlayAttempt) return;
-        try
+        else if (overlayRetryMs == 0 || now >= nextOverlayAttempt)
         {
-            if (overlayRetryMs > 0) vr.ResetOverlay();
-            string? text = draft is null ? subtitles.TextAt(clock.Elapsed, current)
-                : draft.ShowOriginal ? PreviewWithOriginal : PreviewTranslations;
-            if (text is not null)
+            try
             {
-                vr.Show(text, draft ?? current);
-                if (draft is null && subtitles.MarkShown(clock.Elapsed, current.DurationSeconds) is long recognizedAt)
-                    log.Write($"来话识别至字幕：{Stopwatch.GetElapsedTime(recognizedAt).TotalMilliseconds:F0} 毫秒");
-                if (lastOverlayError is not null)
+                if (overlayRetryMs > 0) vr.ResetOverlay();
+                var vrDisplay = draft is not null
+                    ? (draft.ShowOriginal ? PreviewDisplayWithOriginal : PreviewDisplayTranslations)
+                    : current.Enabled ? subtitles.DisplayAt(now, current.ShowOriginal) : SubtitleDisplay.Empty;
+                if (!vrDisplay.IsEmpty)
                 {
-                    log.Write("SteamVR 字幕已恢复显示。");
-                    ClearOverlayError();
+                    vr.Show(vrDisplay.CombinedText, draft ?? current);
+                    if (draft is null) shownAny = true;
+                    if (lastOverlayError is not null)
+                    {
+                        log.Write("SteamVR 字幕已恢复显示。");
+                        ClearOverlayError();
+                    }
                 }
+                else vr.Hide();
+                overlayRetryMs = 0;
             }
-            else vr.Hide();
-            overlayRetryMs = 0;
+            catch (Exception error)
+            {
+                if (lastOverlayError != error.Message) ReportError(error, "VR 字幕");
+                lastOverlayError = error.Message;
+                overlayRetryMs = overlayRetryMs == 0 ? 250 : Math.Min(overlayRetryMs * 2, 2000);
+                nextOverlayAttempt = clock.Elapsed + TimeSpan.FromMilliseconds(overlayRetryMs);
+            }
         }
-        catch (Exception error)
+
+        if (draft is null && shownAny && subtitles.MarkShown(now, current.DurationSeconds) is long recognizedAt)
+            log.Write($"来话识别至字幕：{Stopwatch.GetElapsedTime(recognizedAt).TotalMilliseconds:F0} 毫秒");
+
+        if (!desktopDisplay.ContentEquals(nextDesktop))
         {
-            if (lastOverlayError != error.Message) ReportError(error, "VR 字幕");
-            lastOverlayError = error.Message;
-            overlayRetryMs = overlayRetryMs == 0 ? 250 : Math.Min(overlayRetryMs * 2, 2000);
-            nextOverlayAttempt = clock.Elapsed + TimeSpan.FromMilliseconds(overlayRetryMs);
+            Volatile.Write(ref desktopDisplay, nextDesktop);
+            DesktopSubtitleChanged?.Invoke();
         }
     }
 

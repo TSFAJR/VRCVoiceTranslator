@@ -10,6 +10,10 @@ public sealed record SpeechSettings
     public const string DefaultJapaneseVoice = "longanfengyue_v3.1";
     public bool Enabled { get; init; }
     public SpeechMode Mode { get; init; } = SpeechMode.ChineseOriginal;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TargetLanguage { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Voice { get; init; }
     public string ChineseVoice { get; init; } = DefaultCustomVoice;
     public string EnglishVoice { get; init; } = DefaultCustomVoice;
     public string JapaneseVoice { get; init; } = DefaultJapaneseVoice;
@@ -45,8 +49,12 @@ public sealed record SpeechSettings
             if (!ids.Add(id)) throw new FormatException("音色库中有重复的音色 ID。");
             library.Add(voice with { Id = id, Alias = voice.Alias.Trim() });
         }
+        string? normalizedTarget = string.IsNullOrWhiteSpace(TargetLanguage) ? null : Settings.NormalizeTarget(TargetLanguage);
+        string? normalizedVoice = Voice is null ? null : SpeechVoiceCatalog.RetainUnifiedSelection(library, Voice);
         return this with
         {
+            TargetLanguage = normalizedTarget,
+            Voice = normalizedVoice,
             ChineseVoice = SpeechVoiceCatalog.RetainSelection(library, ChineseVoice, SpeechVoiceLanguages.Chinese),
             EnglishVoice = SpeechVoiceCatalog.RetainSelection(library, EnglishVoice, SpeechVoiceLanguages.English),
             JapaneseVoice = SpeechVoiceCatalog.RetainSelection(library, JapaneseVoice, SpeechVoiceLanguages.Japanese),
@@ -56,15 +64,39 @@ public sealed record SpeechSettings
         };
     }
 
-    public SpeechModeOptions SelectMode() => Mode switch
+    public string? EffectiveTarget => !string.IsNullOrWhiteSpace(TargetLanguage)
+        ? TargetLanguage
+        : Mode switch
+        {
+            SpeechMode.EnglishTranslation => "EN-US",
+            SpeechMode.JapaneseTranslation => "JA",
+            _ => null
+        };
+
+    public SpeechModeOptions SelectMode() => SelectMode(SourceLanguage.Chinese);
+
+    public SpeechModeOptions SelectMode(SourceLanguage sourceLanguage)
     {
-        SpeechMode.EnglishTranslation => new(EnglishVoice, "en", "EN-US", "Great, we can finally hear each other!"),
-        SpeechMode.JapaneseTranslation => new(JapaneseVoice, "ja", "JA", "やった、やっとお互いの声が聞こえるね！"),
-        _ => new(ChineseVoice, "zh", null, PreviewOriginal)
-    };
+        string? target = EffectiveTarget;
+        var language = target is not null
+            ? SpeechLanguages.FromTargetCode(target)
+            : SpeechLanguages.FromSourceLanguage(sourceLanguage);
+        string hintCode = language?.HintCode ?? "";
+        string sampleText = language?.SampleText ?? PreviewOriginal;
+        string voice = Voice is not null
+            ? Voice
+            : language?.Flag switch
+            {
+                SpeechVoiceLanguages.English => EnglishVoice,
+                SpeechVoiceLanguages.Japanese => JapaneseVoice,
+                _ => ChineseVoice
+            };
+        return new(voice, hintCode, target, sampleText);
+    }
 
     private const string PreviewOriginal = "太好了，终于能听见彼此的声音了！";
-    public SpeechSelection PreviewSpeech() => SpeechExpression.Select(this, PreviewOriginal, SelectMode().SampleText);
+    public SpeechSelection PreviewSpeech(SourceLanguage sourceLanguage = SourceLanguage.Chinese) =>
+        SpeechExpression.Select(this, PreviewOriginal, SelectMode(sourceLanguage).SampleText);
 }
 
 public sealed record SpeechModeOptions(string Voice, string Language, string? Target, string SampleText);
@@ -80,7 +112,7 @@ public static class TakeTranslation
             return await translator.TranslateAsync(original, settings, cancellation).ConfigureAwait(false);
 
         cancellation.ThrowIfCancellationRequested();
-        string? target = settings.Speech.SelectMode().Target;
+        string? target = settings.Speech.SelectMode(settings.SourceLanguage).Target;
         if (target is null)
         {
             announce(SpeechExpression.Select(settings.Speech, original, original));

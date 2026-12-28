@@ -297,6 +297,8 @@ public sealed class BailianClient
         var parameters = new Dictionary<string, object>
         {
             ["format"] = "pcm", ["sample_rate"] = 16000,
+            ["vad_model"] = incoming ? "far_field_meeting_16k" : "near_meeting_16k",
+            ["heartbeat"] = true,
             ["disfluency_removal_enabled"] = false, ["intermediate_result_enabled"] = false
         };
         if (incoming)

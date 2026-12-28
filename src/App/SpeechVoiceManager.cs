@@ -114,6 +114,7 @@ internal sealed class SpeechVoiceManager : Form
     {
         Draft = Draft with
         {
+            Voice = Draft.Voice == previous ? replacement : Draft.Voice,
             ChineseVoice = Draft.ChineseVoice == previous ? replacement : Draft.ChineseVoice,
             EnglishVoice = Draft.EnglishVoice == previous ? replacement : Draft.EnglishVoice,
             JapaneseVoice = Draft.JapaneseVoice == previous ? replacement : Draft.JapaneseVoice
@@ -127,13 +128,7 @@ internal sealed class SpeechVoiceManager : Form
         {
             list.Items.Clear();
             foreach (var voice in voices)
-            {
-                var names = new List<string>(3);
-                if (voice.Languages.HasFlag(SpeechVoiceLanguages.Chinese)) names.Add("中文");
-                if (voice.Languages.HasFlag(SpeechVoiceLanguages.English)) names.Add("英文");
-                if (voice.Languages.HasFlag(SpeechVoiceLanguages.Japanese)) names.Add("日文");
-                list.Items.Add(new ListViewItem([voice.Alias, voice.Id, string.Join("、", names)]));
-            }
+                list.Items.Add(new ListViewItem([voice.Alias, voice.Id, SpeechLanguages.FormatFlags(voice.Languages)]));
             if (selectedIndex >= 0)
             {
                 list.Items[selectedIndex].Selected = true;

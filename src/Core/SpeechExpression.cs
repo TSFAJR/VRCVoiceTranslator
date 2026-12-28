@@ -10,14 +10,16 @@ public sealed record SpeechTag(string Id, string Label, bool IsSound = false)
     internal string? Instruction(string language)
     {
         if (IsSound) return null;
-        string spokenLanguage = language switch { "en" => "英语", "ja" => "日语", _ => "中文" };
+        string? spokenLanguage = SpeechLanguages.FromHintCode(language)?.Name;
         string style = Id switch
         {
             "asmr" => "贴近听者，用柔和的气声轻轻说话",
             "whispers" => "用可以听清的耳语悄声说话",
             _ => $"用明显的{Label}语气说话"
         };
-        return $"请用{spokenLanguage}朗读原文。从第一个字开始就{style}，保持到句尾。";
+        return spokenLanguage is null
+            ? $"请朗读原文。从第一个字开始就{style}，保持到句尾。"
+            : $"请用{spokenLanguage}朗读原文。从第一个字开始就{style}，保持到句尾。";
     }
 }
 
